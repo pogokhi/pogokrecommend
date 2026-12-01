@@ -834,10 +834,10 @@ export const RollbookModel = {
       }
     }
     if (registryMap) {
-      if (typeof statusFilterFn === 'function' && registryMap instanceof Map) {
+      if (registryMap instanceof Map) {
         for (const p of periods) {
           const regRec = registryMap.get(`${dateStr}_${p}_${studentId}`);
-          if (regRec && statusFilterFn(regRec.rawStatus) && regRec.record?.reason && String(regRec.record.reason).trim()) {
+          if (regRec && (!statusFilterFn || statusFilterFn(regRec.rawStatus)) && regRec.record?.reason && String(regRec.record.reason).trim()) {
             return String(regRec.record.reason).trim();
           }
         }
@@ -975,7 +975,7 @@ export const RollbookModel = {
     }
 
     // 4) 인정(체험) 키워드 및 단순 대학 탐방·체험 -> '인(체험)'
-    if (/학교장허가|교외체험학습|현장체험학습|교외체험|체험학습|교외|체험|가족|대학탐방|캠퍼스투어|탐방|견학|투어|답사|여행/.test(combined)) {
+    if (/학교장허가|교외체험학습|현장체험학습|교외체험|체험학습|현장학습|교외학습|체험활동|교외|체험|가족|대학탐방|캠퍼스투어|탐방|견학|투어|답사|여행|친척방문|고향방문/.test(combined)) {
       return '인(체험)';
     }
 
@@ -1222,7 +1222,7 @@ export const RollbookModel = {
         }
       }
 
-      const reasonMissingWarning = isApprovedCat && !reason && !inferredSource;
+      const reasonMissingWarning = !pendingMissingWarning && !reason;
 
       entries.push({
         date: dateStr,
@@ -1283,11 +1283,14 @@ export const RollbookModel = {
         });
       }
       if (e.matched && e.reasonMissingWarning) {
+        const isApprovedCat = this.isApprovedCsvCategory(e.catText);
         items.push({
           severity: 'warning',
           who,
           when: `${e.date} (${periodsLabel})`,
-          detail: `원본 구분 '${e.catText}'의 사유가 비어 있어 공결/체험 세부 분류 확인이 필요합니다. (현재 '${e.status}')`
+          detail: (isApprovedCat && !e.inferredSource)
+            ? `원본 구분 '${e.catText}'의 사유가 비어 있어 공결/체험 세부 분류 확인이 필요합니다. (현재 '${e.status}')`
+            : `원본 구분 '${e.catText || '-'}'의 사유가 비어 있습니다. 필요 시 사유를 확인해 주세요.`
         });
       }
       if (e.pendingMissingWarning || this.isPendingMissingAttendanceStatus(e.status)) {
@@ -3191,6 +3194,24 @@ export const RollbookModel = {
   },
 
   /**
+   * 인정('인') 계열 상태 여부 판정 ('인(생리)', '인(체험)', '인(공결)', '인' 등)
+   */
+  isApprovedAttendanceStatus(rawStatus) {
+    const s = String(rawStatus || '').replace(/\s+/g, '').trim();
+    return /^인(\(|$)/.test(s) || s === '생리' || s === '체험' || s === '체' || s === '경조사' || s === '전염병' || s === '공결' || s === '출석인정';
+  },
+
+  /**
+   * 수동 좌클릭 '인'('인(생리)'·'인(기타)' 등) 체크 후 사유에 체험학습 유사 용어가 적힌 경우 판별
+   */
+  isManualApprovedWithExperienceReason(rawStatus, reasonText, student = null) {
+    if (!this.isApprovedAttendanceStatus(rawStatus)) return false;
+    const reason = String(reasonText || '').trim();
+    if (!reason || reason === '-') return false;
+    return this.classifyApprovedReason(reason, '', '', student) === '인(체험)';
+  },
+
+  /**
    * 기존 DB에 '인(체험)'으로 잘못 들어간 대입 면접, 특수·순회학생 직업위탁/현장실습, 기타 공결 사유 판별
    */
   isNonExperienceReason(reasonText, student = null) {
@@ -3321,12 +3342,41 @@ export const RollbookModel = {
       candidateDatesByStudent.get(studentId).add(dateStr);
     };
 
+    const studentLookup = new Map((filteredStudents || []).map(st => [String(st.studentId || '').trim(), st]));
+
     if (overridesMap instanceof Map) {
+      const candidateReasonsByStudentDate = new Map();
       overridesMap.forEach((rec) => {
-        if (!rec || !rec.date || !this.isExperienceAttendanceStatus(rec.status)) return;
+        if (!rec || !rec.date) return;
         const stId = String(rec.studentId || String(rec.key || '').split('_')[2] || '').trim();
-        addCandidate(stId, String(rec.date).trim());
+        const dateStr = String(rec.date).trim();
+        if (!stId || !dateStr || dateStr < calcStart || dateStr > calcEnd) return;
+        const stObj = studentLookup.get(stId) || null;
+        if (this.isExperienceAttendanceStatus(rec.status)) {
+          addCandidate(stId, dateStr);
+          return;
+        }
+        const recReason = String(rec.reason || '').trim();
+        if (recReason && this.classifyApprovedReason(recReason, '', '', stObj) === '인(체험)') {
+          if (this.isApprovedAttendanceStatus(rec.status)) {
+            addCandidate(stId, dateStr);
+          } else {
+            // '조' 등 사유만 적힌 행이 있으면 같은 날 다른 교시의 '인' 체크 여부를 확인하기 위해 기록
+            candidateReasonsByStudentDate.set(`${stId}|${dateStr}`, true);
+          }
+        }
       });
+
+      if (candidateReasonsByStudentDate.size > 0) {
+        overridesMap.forEach((rec) => {
+          if (!rec || !rec.date) return;
+          const stId = String(rec.studentId || String(rec.key || '').split('_')[2] || '').trim();
+          const dateStr = String(rec.date).trim();
+          if (candidateReasonsByStudentDate.has(`${stId}|${dateStr}`) && this.isApprovedAttendanceStatus(rec.status)) {
+            addCandidate(stId, dateStr);
+          }
+        });
+      }
     }
 
     if (registryMap instanceof Map) {
@@ -3407,9 +3457,28 @@ export const RollbookModel = {
         const amClassSlots = [1, 2, 3, 4];
         const pmClassSlots = [5, 6, 7].filter(p => p <= maxPeriod);
 
+        const explicitExpReason = this.getDailyReason(
+          st.studentId,
+          dateStr,
+          overridesMap,
+          registryMap,
+          (raw) => this.isExperienceAttendanceStatus(raw)
+        ) || '';
+        const approvedDayReason = explicitExpReason || this.getDailyReason(
+          st.studentId,
+          dateStr,
+          overridesMap,
+          registryMap,
+          (raw) => this.isApprovedAttendanceStatus(raw)
+        ) || this.getDailyReason(st.studentId, dateStr, overridesMap, registryMap) || '';
+
         const isExp = (p) => {
           const eff = this.getEffectiveStudentPeriodStatus(st, dayOfWeek, p, dateStr, false, overridesMap, registryMap);
-          return this.isExperienceAttendanceStatus(eff.rawStatus || eff.text);
+          const rawSt = String(eff.rawStatus || eff.text || '').trim();
+          if (this.isExperienceAttendanceStatus(rawSt)) return true;
+          const periodOv = overridesMap instanceof Map ? overridesMap.get(`${dateStr}_${p}_${st.studentId}`) : null;
+          const periodReason = String(periodOv?.reason || '').trim() || approvedDayReason;
+          return this.isManualApprovedWithExperienceReason(rawSt, periodReason, st);
         };
 
         const amClassMatched = amClassSlots.filter(isExp);
@@ -3432,13 +3501,7 @@ export const RollbookModel = {
         const hasPm = hasClassExp ? (pmClassMatched.length > 0) : hasClosingHomeroom;
         if (!hasAm && !hasPm) return;
 
-        const reason = this.getDailyReason(
-          st.studentId,
-          dateStr,
-          overridesMap,
-          registryMap,
-          (raw) => this.isExperienceAttendanceStatus(raw)
-        ) || '';
+        const reason = explicitExpReason || approvedDayReason || '';
         // 기존 DB 데이터 안전장치: 대입 면접·특수/순회학생 직업위탁·현장실습 등 공결 사유가 적힌 날은 합산에서 제외
         if (!ignoreReasonFilter && this.isNonExperienceReason(reason, st)) {
           if (inQueryPeriod) {
@@ -3791,6 +3854,230 @@ export const RollbookModel = {
         retentionCount,
         nearCount,
         totalAbsenceDaysSum,
+        loadedOverridesInPeriod
+      },
+      rows
+    };
+  },
+
+  /**
+   * 출결기록 오류점검:
+   * 선택한 단일 점검 타겟(options.target)에 맞춰 오류를 빠르게 집중 집계
+   * - 'missing_reason' (기본): 출결구분은 체크되어 있으나 사유가 누락된 건
+   * - 'pending_missing': 출결구분·사유가 모두 미입력('미(미입력)')된 건
+   * - 'approved_review': 인(체험)·인(공결) 세부 분류 오분류/사유 누락 의심 건
+   * - 'withdrawn_after': 자퇴·전출·유예 변동일 이후 출결 기록 잔존 건
+   */
+  calculateAttendanceAuditErrors(allStudents, holidaysMap, overridesMap, registryMap = null, options = {}) {
+    const target = String(options.target || 'missing_reason').trim();
+    const startDate = String(options.startDate || '2026-03-01').trim();
+    const endDate = String(options.endDate || '2027-02-28').trim();
+    const monthFilter = String(options.month || 'all').trim();
+    const todayStr = String(options.todayStr || this.getTodayInfo().dateStr || '').trim();
+    const includeWithdrawn = target === 'withdrawn_after' ? true : !!options.includeWithdrawn;
+
+    const {
+      availableGrades,
+      periodStudents,
+      currentEnrolledStudents,
+      withdrawnStudents,
+      filteredStudents
+    } = this.filterEnrolledStudents(allStudents, {
+      grade: options.grade,
+      ban: options.ban,
+      startDate,
+      endDate,
+      todayStr,
+      includeWithdrawn
+    });
+
+    const studentSource = target === 'withdrawn_after'
+      ? (allStudents || []).filter(st =>
+          (String(options.grade || 'all') === 'all' || this.getStudentGrade(st) === String(options.grade)) &&
+          (String(options.ban || 'all') === 'all' || Number(st.ban) === Number(options.ban))
+        )
+      : filteredStudents;
+    const studentById = new Map(studentSource.map(st => [String(st.studentId || '').trim(), st]));
+    const periodOrder = ['조', 1, 2, 3, 4, 5, 6, 7, '종'];
+    const dayNames = ['일', '월', '화', '수', '목', '금', '토'];
+    const isChangcheMarker = (raw) => /^(창|자|동|봉|진)$/.test(String(raw || '').trim());
+
+    let loadedOverridesInPeriod = 0;
+    const groupedByStudentDate = new Map();
+
+    if (overridesMap instanceof Map) {
+      overridesMap.forEach((rec) => {
+        if (!rec || !rec.date) return;
+        const dateStr = String(rec.date).trim();
+        if (dateStr < startDate || dateStr > endDate) return;
+        if (monthFilter !== 'all' && !dateStr.startsWith(`${monthFilter}-`)) return;
+
+        loadedOverridesInPeriod += 1;
+
+        const studentId = String(rec.studentId || String(rec.key || '').split('_')[2] || '').trim();
+        const st = studentById.get(studentId);
+        if (!st) return;
+
+        const isEnrolled = this.isStudentEnrolledOnDate(st, dateStr);
+        if (target === 'withdrawn_after') {
+          if (isEnrolled) return;
+        } else if (!isEnrolled) {
+          return;
+        }
+
+        const rawStatus = String(rec.status || '').trim();
+        if (!rawStatus || rawStatus === '출석' || rawStatus === '현' || isChangcheMarker(rawStatus)) return;
+
+        const periodVal = (rec.period === '조' || rec.period === '종')
+          ? rec.period
+          : parseInt(rec.period, 10);
+        if (!periodOrder.includes(periodVal)) return;
+
+        const stGrade = this.getStudentGrade(st);
+        if (holidaysMap && (this.isHoliday(holidaysMap, dateStr, stGrade) || this.isPeriodCancelled(holidaysMap, dateStr, periodVal, stGrade))) {
+          return;
+        }
+
+        const groupKey = `${studentId}|${dateStr}`;
+        if (!groupedByStudentDate.has(groupKey)) {
+          groupedByStudentDate.set(groupKey, {
+            student: st,
+            date: dateStr,
+            sessionsByPeriod: new Map()
+          });
+        }
+        groupedByStudentDate.get(groupKey).sessionsByPeriod.set(periodVal, {
+          period: periodVal,
+          rawStatus,
+          isPendingMissing: this.isPendingMissingAttendanceStatus(rawStatus)
+        });
+      });
+    }
+
+    const rows = [];
+    const affectedStudentSet = new Set();
+
+    groupedByStudentDate.forEach((group) => {
+      const { student, date, sessionsByPeriod } = group;
+      const sessions = Array.from(sessionsByPeriod.values())
+        .sort((a, b) => periodOrder.indexOf(a.period) - periodOrder.indexOf(b.period));
+      if (sessions.length === 0) return;
+
+      const markedSessions = sessions.filter(s => !s.isPendingMissing);
+      const pendingSessions = sessions.filter(s => s.isPendingMissing);
+      const dailyReason = this.getDailyReason(student.studentId, date, overridesMap, registryMap);
+
+      let errorType = '';
+      let errorLabel = '';
+      let errorDetail = '';
+      let targetSessions = sessions;
+
+      if (target === 'missing_reason') {
+        if (markedSessions.length === 0 || dailyReason) return;
+        errorType = 'missing_reason';
+        errorLabel = '사유 누락';
+        errorDetail = '교시별 출결 구분은 체크되어 있으나 사유가 입력되어 있지 않습니다.';
+        targetSessions = markedSessions;
+      } else if (target === 'pending_missing') {
+        if (pendingSessions.length === 0) return;
+        errorType = 'pending_missing';
+        errorLabel = '구분·사유 미입력';
+        errorDetail = '결시교시만 체크되고 출결구분·사유가 모두 미입력 상태입니다. (통계 제외)';
+        targetSessions = pendingSessions;
+      } else if (target === 'approved_review') {
+        const approvedSessions = markedSessions.filter(s =>
+          s.rawStatus.startsWith('인') || s.rawStatus.includes('체험') || s.rawStatus.includes('공결') || s.rawStatus === '체'
+        );
+        if (approvedSessions.length === 0) return;
+
+        const hasExperience = approvedSessions.some(s =>
+          s.rawStatus === '인(체험)' || s.rawStatus === '체' || s.rawStatus.includes('체험')
+        );
+        const hasGenericApproved = approvedSessions.some(s =>
+          s.rawStatus === '인(기타)' || s.rawStatus === '인' || s.rawStatus === '출석인정'
+        );
+
+        if (hasExperience && dailyReason && this.isUnapprovedPrepReason(dailyReason, true)) {
+          errorLabel = '미인정 사유 의심';
+          errorDetail = `인(체험)에 미인정성 사유('${dailyReason}')가 포함되어 있습니다.`;
+        } else if (hasExperience && dailyReason && this.isNonExperienceReason(dailyReason, student)) {
+          errorLabel = '공결 오분류 의심';
+          errorDetail = `인(체험)에 공결성 사유('${dailyReason}')가 기록되어 있습니다.`;
+        } else if (hasExperience && !dailyReason) {
+          errorLabel = '체험 사유 공란';
+          errorDetail = '인(체험)으로 체크되어 있으나 사유가 비어 있습니다.';
+        } else if (hasGenericApproved) {
+          errorLabel = '세부 구분 미확정';
+          errorDetail = `출석인정 세부 5종(생리·체험·공결·전염병·경조사)이 확정되지 않았습니다.${dailyReason ? ` (사유: ${dailyReason})` : ''}`;
+        } else {
+          return;
+        }
+        errorType = 'approved_review';
+        targetSessions = approvedSessions;
+      } else if (target === 'withdrawn_after') {
+        errorType = 'withdrawn_after';
+        errorLabel = '변동일 이후 기록';
+        errorDetail = `학적 변동(${student.pRemark || '제적/전출/자퇴'}) 이후 날짜에 출결 기록이 남아 있습니다.`;
+        targetSessions = sessions;
+      } else {
+        return;
+      }
+
+      const dObj = new Date(`${date}T00:00:00`);
+      const dayOfWeek = !isNaN(dObj.getTime()) ? dayNames[dObj.getDay()] : '';
+      const statusCounts = new Map();
+      targetSessions.forEach(s => {
+        const label = s.isPendingMissing ? '미(미입력)' : (this.getStatusDisplayText(s.rawStatus) || s.rawStatus);
+        statusCounts.set(label, (statusCounts.get(label) || 0) + 1);
+      });
+      const statusLabels = Array.from(statusCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([label]) => label);
+
+      affectedStudentSet.add(student.studentId);
+      rows.push({
+        studentId: student.studentId,
+        grade: this.getStudentGrade(student),
+        ban: student.ban,
+        num: student.num,
+        name: student.name,
+        pRemark: student.pRemark || '',
+        isWithdrawn: !this.isStudentEnrolledOnDate(student, todayStr),
+        date,
+        month: date.slice(0, 7),
+        dayOfWeek,
+        periods: targetSessions.map(s => s.period),
+        periodsLabel: targetSessions.map(s => s.period).join(','),
+        periodCount: targetSessions.length,
+        statusLabel: statusLabels.join(', '),
+        reason: dailyReason || '',
+        errorType,
+        errorLabel,
+        errorDetail
+      });
+    });
+
+    rows.sort((a, b) =>
+      b.date.localeCompare(a.date) ||
+      (Number(a.grade) - Number(b.grade)) ||
+      (Number(a.ban) - Number(b.ban)) ||
+      (Number(a.num) - Number(b.num))
+    );
+
+    return {
+      target,
+      availableGrades,
+      startDate,
+      endDate,
+      monthFilter,
+      todayStr,
+      includeWithdrawn,
+      summary: {
+        totalErrors: rows.length,
+        affectedStudentCount: affectedStudentSet.size,
+        currentEnrolledCount: currentEnrolledStudents.length,
+        withdrawnCount: withdrawnStudents.length,
+        totalWithWithdrawnCount: periodStudents.length,
         loadedOverridesInPeriod
       },
       rows

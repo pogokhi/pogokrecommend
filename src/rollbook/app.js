@@ -76,6 +76,9 @@ class App {
       statsEndDate: `${autoAcademicYear + 1}-02-28`,
       statsStatusFilter: 'all',
       unexcusedStatusFilter: 'all',
+      auditMonth: 'all',
+      auditTarget: 'missing_reason',
+      auditErrorTypeFilter: 'all',
       statsIncludeWithdrawn: false,
       expandedStatsStudentIds: new Set(),
       expandedUnexcusedStudentIds: new Set(),
@@ -2072,41 +2075,99 @@ class App {
     return (this.loadedDateRanges || []).some(([s, e]) => s <= startDate && e >= endDate);
   }
 
-  isCurrentStatsQueried() {
-    const view = this.state.view;
-    if (view !== 'stats' && view !== 'unexcused') return false;
+  getAuditDateRange() {
+    const ay = parseInt(this.state.statsAcademicYear, 10) || this.autoAcademicYear;
+    const isLeap = ((ay + 1) % 4 === 0 && ((ay + 1) % 100 !== 0 || (ay + 1) % 400 === 0));
+    const yearStart = `${ay}-03-01`;
+    const yearEnd = `${ay + 1}-02-${isLeap ? '29' : '28'}`;
+    const monthStr = String(this.state.auditMonth || 'all').trim();
+    const mMatch = /^(\d{4})-(\d{2})$/.exec(monthStr);
+    if (!mMatch) {
+      return { startDate: yearStart, endDate: yearEnd, yearStart, yearEnd, month: 'all' };
+    }
+    const y = Number(mMatch[1]);
+    const m = Number(mMatch[2]);
+    const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    return {
+      startDate: `${monthStr}-01`,
+      endDate: `${monthStr}-${String(lastDay).padStart(2, '0')}`,
+      yearStart,
+      yearEnd,
+      month: monthStr
+    };
+  }
+
+  getActiveStatsBounds() {
+    if (this.state.view === 'audit') {
+      const { startDate, endDate, yearStart, yearEnd } = this.getAuditDateRange();
+      return {
+        startDate,
+        endDate,
+        fetchStart: startDate,
+        fetchEnd: endDate,
+        yearStart,
+        yearEnd
+      };
+    }
     const startDate = this.state.statsStartDate;
     const endDate = this.state.statsEndDate;
+    if (!startDate || !endDate) {
+      return { startDate: '', endDate: '', fetchStart: '', fetchEnd: '', yearStart: '', yearEnd: '' };
+    }
+    const { yearStart, yearEnd } = RollbookModel.getAcademicYearBounds(startDate);
+    return {
+      startDate,
+      endDate,
+      fetchStart: startDate < yearStart ? startDate : yearStart,
+      fetchEnd: endDate > yearEnd ? endDate : yearEnd,
+      yearStart,
+      yearEnd
+    };
+  }
+
+  getAuditTargetSuffix() {
+    return this.state.view === 'audit'
+      ? `|${this.state.auditTarget || 'missing_reason'}`
+      : '';
+  }
+
+  isCurrentStatsQueried() {
+    const view = this.state.view;
+    if (view !== 'stats' && view !== 'unexcused' && view !== 'audit') return false;
+    const { startDate, endDate, yearStart, yearEnd } = this.getActiveStatsBounds();
     const ban = String(this.state.statsBan || 'all');
     if (!startDate || !endDate) return false;
-    return this._queriedStatsKeys.has(`${view}|${startDate}|${endDate}|${ban}`)
-      || this._queriedStatsKeys.has(`${view}|${startDate}|${endDate}|all`);
+    const scopeKey = `${view}${this.getAuditTargetSuffix()}`;
+    return this._queriedStatsKeys.has(`${scopeKey}|${startDate}|${endDate}|${ban}`)
+      || this._queriedStatsKeys.has(`${scopeKey}|${startDate}|${endDate}|all`)
+      || (yearStart && yearEnd && (
+        this._queriedStatsKeys.has(`${scopeKey}|${yearStart}|${yearEnd}|${ban}`)
+        || this._queriedStatsKeys.has(`${scopeKey}|${yearStart}|${yearEnd}|all`)
+      ));
   }
 
   async runStatsQuery() {
     const view = this.state.view;
-    if (view !== 'stats' && view !== 'unexcused') return;
+    if (view !== 'stats' && view !== 'unexcused' && view !== 'audit') return;
     await this.ensureStatsDataLoaded({ markQueried: true });
   }
 
   async ensureStatsDataLoaded(options = {}) {
     const view = this.state.view;
-    const startDate = this.state.statsStartDate;
-    const endDate = this.state.statsEndDate;
+    if (view !== 'stats' && view !== 'unexcused' && view !== 'audit') return;
+    const { startDate, endDate, fetchStart, fetchEnd } = this.getActiveStatsBounds();
     const ban = String(this.state.statsBan || 'all');
-    if (!startDate || !endDate) return;
+    if (!startDate || !endDate || !fetchStart || !fetchEnd) return;
 
-    // 잔여일수는 조회 기간이 1년 미만이어도 항상 해당 학년도 전체(03-01~익년 02-28/29) 기준으로 계산하므로 연간 범위를 로드
-    const { yearStart, yearEnd } = RollbookModel.getAcademicYearBounds(startDate);
-    const fetchStart = startDate < yearStart ? startDate : yearStart;
-    const fetchEnd = endDate > yearEnd ? endDate : yearEnd;
-
+    const auditTarget = this.state.auditTarget || 'missing_reason';
     const hasWeeklyExp = view === 'stats' && (this.state.allStudents || []).some(st =>
       st.weeklyAtt && Object.values(st.weeklyAtt).some(w => w && w.type && w.type.includes('체험'))
     );
-    const statusMode = (view === 'stats' && !hasWeeklyExp) ? 'experience' : 'all';
+    const statusMode = view === 'audit'
+      ? `audit_${auditTarget}`
+      : ((view === 'stats' && !hasWeeklyExp) ? 'experience' : (view === 'unexcused' ? 'unexcused' : 'all'));
 
-    const queryKey = `${view}|${startDate}|${endDate}|${ban}`;
+    const queryKey = `${view}${this.getAuditTargetSuffix()}|${startDate}|${endDate}|${ban}`;
     const fullCacheKey = `${fetchStart}|${fetchEnd}|all|all`;
     const banAllCacheKey = `${fetchStart}|${fetchEnd}|${ban}|all`;
     const allModeCacheKey = `${fetchStart}|${fetchEnd}|all|${statusMode}`;
@@ -2114,7 +2175,7 @@ class App {
 
     const alreadyLoaded = this.isDateRangeLoaded(fetchStart, fetchEnd)
       || this._loadedBanQueries.has(fullCacheKey)
-      || this._loadedBanQueries.has(banAllCacheKey)
+      || (!statusMode.startsWith('audit_') && this._loadedBanQueries.has(banAllCacheKey))
       || this._loadedBanQueries.has(allModeCacheKey)
       || this._loadedBanQueries.has(modeCacheKey);
 
@@ -2123,7 +2184,7 @@ class App {
     }
 
     if (alreadyLoaded) {
-      if (options.markQueried && (view === 'stats' || view === 'unexcused')) {
+      if (options.markQueried && (view === 'stats' || view === 'unexcused' || view === 'audit')) {
         this.renderContent();
       }
       return;
@@ -2131,27 +2192,45 @@ class App {
 
     this._statsLoading = true;
     this._statsLoadError = '';
-    if (view === 'stats' || view === 'unexcused') {
+    if (view === 'stats' || view === 'unexcused' || view === 'audit') {
       this.renderContent();
     }
 
-    const banStudentIds = (ban !== 'all')
-      ? (this.state.allStudents || [])
-          .filter(st => Number(st.ban) === Number(ban))
-          .map(st => String(st.studentId || '').trim())
-          .filter(Boolean)
-      : [];
+    let scopedStudentIds = [];
+    if (statusMode === 'audit_withdrawn_after') {
+      const gradeFilter = String(this.state.statsGrade || 'all');
+      scopedStudentIds = (this.state.allStudents || [])
+        .filter(st => {
+          if (gradeFilter !== 'all' && RollbookModel.getStudentGrade(st) !== gradeFilter) return false;
+          if (ban !== 'all' && Number(st.ban) !== Number(ban)) return false;
+          return !!st.enrollmentChangeDate || !RollbookModel.isStudentEnrolledOnDate(st, fetchEnd);
+        })
+        .map(st => String(st.studentId || '').trim())
+        .filter(Boolean);
+    } else if (ban !== 'all') {
+      scopedStudentIds = (this.state.allStudents || [])
+        .filter(st => Number(st.ban) === Number(ban))
+        .map(st => String(st.studentId || '').trim())
+        .filter(Boolean);
+    } else if (view === 'unexcused') {
+      scopedStudentIds = (this.state.allStudents || [])
+        .filter(st => st.weeklyAtt && Object.values(st.weeklyAtt).some(w =>
+          w && w.type && RollbookModel.isUnexcusedAttendanceStatus(w.type)
+        ))
+        .map(st => String(st.studentId || '').trim())
+        .filter(Boolean);
+    }
 
     try {
       this.updateSaveIndicator('출결기록 불러오는 중... ☁️', true);
       const rows = await SheetAPI.fetchAttendanceRecordsByRange(fetchStart, fetchEnd, {
         ban,
-        studentIds: banStudentIds,
+        studentIds: scopedStudentIds,
         statusMode
       });
       RollbookModel.parseSupabaseRecords(rows, this.state.attendanceOverrides);
       this._loadedBanQueries.add(modeCacheKey);
-      if (ban !== 'all') {
+      if (ban !== 'all' && !statusMode.startsWith('audit_')) {
         this._loadedBanQueries.add(banAllCacheKey);
       }
       if (ban === 'all' && statusMode === 'all') {
@@ -2167,7 +2246,7 @@ class App {
       this._statsLoadError = (err && err.message) ? err.message : '출결 기록 조회 실패';
     } finally {
       this._statsLoading = false;
-      if (this.state.view === 'stats' || this.state.view === 'unexcused') {
+      if (this.state.view === 'stats' || this.state.view === 'unexcused' || this.state.view === 'audit') {
         this.renderContent();
       }
     }
@@ -2448,8 +2527,8 @@ class App {
         </div>
         ${specialToggleHtml}
       `;
-    } else if (view === 'stats' || view === 'unexcused') {
-      const { statsAcademicYear, statsGrade, statsBan, statsStartDate, statsEndDate, allStudents } = this.state;
+    } else if (view === 'stats' || view === 'unexcused' || view === 'audit') {
+      const { statsAcademicYear, statsGrade, statsBan, statsStartDate, statsEndDate, auditMonth, auditTarget, allStudents } = this.state;
       const detectedGrades = Array.from(new Set((allStudents || []).map(st => RollbookModel.getStudentGrade(st)))).sort();
       const gradeList = detectedGrades.length > 0 ? detectedGrades : ['3'];
 
@@ -2461,7 +2540,59 @@ class App {
       const banOptions = `<option value="all" ${statsBan === 'all' ? 'selected' : ''}>전체 학급</option>` +
         this.allBans.map(b => `<option value="${b}" ${String(statsBan) === String(b) ? 'selected' : ''}>${b}반</option>`).join('');
 
+      let targetSelectHtml = '';
+      let periodControlHtml = '';
+      if (view === 'audit') {
+        const auditTargets = [
+          { val: 'missing_reason', label: '구분 있음 · 사유 누락 (체크됨·사유 공란)' },
+          { val: 'pending_missing', label: "구분·사유 모두 미입력 ('미' 임시표시)" },
+          { val: 'approved_review', label: '인(체험)·인(공결) 세부 분류 의심' },
+          { val: 'withdrawn_after', label: '제적(자퇴·전출·유예)일 이후 출결 잔존' }
+        ];
+        const targetOptions = auditTargets.map(t =>
+          `<option value="${t.val}" ${String(auditTarget || 'missing_reason') === t.val ? 'selected' : ''}>${t.label}</option>`
+        ).join('');
+        targetSelectHtml = `
+          <div class="control-group">
+            <label class="control-label">점검 항목:</label>
+            <div class="week-select-container" style="flex-wrap: wrap; gap: 6px;">
+              <select id="auditTargetSelect" class="styled-select" title="세부 점검 항목 선택" style="min-width: 245px; font-weight: 700;">${targetOptions}</select>
+            </div>
+          </div>
+        `;
+
+        const auditMonthItems = [];
+        for (let m = 3; m <= 12; m++) {
+          auditMonthItems.push({ val: `${statsAcademicYear}-${String(m).padStart(2, '0')}`, label: `${statsAcademicYear}년 ${m}월` });
+        }
+        for (let m = 1; m <= 2; m++) {
+          auditMonthItems.push({ val: `${statsAcademicYear + 1}-${String(m).padStart(2, '0')}`, label: `${statsAcademicYear + 1}년 ${m}월` });
+        }
+        const monthOptions = `<option value="all" ${String(auditMonth || 'all') === 'all' ? 'selected' : ''}>전체 월</option>` +
+          auditMonthItems.map(item => `<option value="${item.val}" ${String(auditMonth) === item.val ? 'selected' : ''}>${item.label}</option>`).join('');
+        periodControlHtml = `
+          <div class="control-group">
+            <label class="control-label">조회 월:</label>
+            <div class="week-select-container" style="flex-wrap: wrap; gap: 6px;">
+              <select id="auditMonthSelect" class="styled-select" title="조회 월 선택">${monthOptions}</select>
+            </div>
+          </div>
+        `;
+      } else {
+        periodControlHtml = `
+          <div class="control-group">
+            <label class="control-label">조회 기간:</label>
+            <div class="week-select-container" style="flex-wrap: wrap; gap: 6px;">
+              <input type="date" id="statsStartDateInput" class="styled-input" value="${escapeHtml(statsStartDate)}" style="width: auto; font-size: 12px; padding: 4px 8px;" />
+              <span style="color:#64748b; font-weight:700;">~</span>
+              <input type="date" id="statsEndDateInput" class="styled-input" value="${escapeHtml(statsEndDate)}" style="width: auto; font-size: 12px; padding: 4px 8px;" />
+            </div>
+          </div>
+        `;
+      }
+
       html = `
+        ${targetSelectHtml}
         <div class="control-group">
           <label class="control-label">대상 선택:</label>
           <div class="week-select-container" style="flex-wrap: wrap; gap: 6px;">
@@ -2471,14 +2602,7 @@ class App {
             <button type="button" id="statsSearchBtn" class="btn btn-primary" style="padding: 6px 14px; font-size: 12.5px; font-weight: 700;">🔍 조회</button>
           </div>
         </div>
-        <div class="control-group">
-          <label class="control-label">조회 기간:</label>
-          <div class="week-select-container" style="flex-wrap: wrap; gap: 6px;">
-            <input type="date" id="statsStartDateInput" class="styled-input" value="${escapeHtml(statsStartDate)}" style="width: auto; font-size: 12px; padding: 4px 8px;" />
-            <span style="color:#64748b; font-weight:700;">~</span>
-            <input type="date" id="statsEndDateInput" class="styled-input" value="${escapeHtml(statsEndDate)}" style="width: auto; font-size: 12px; padding: 4px 8px;" />
-          </div>
-        </div>
+        ${periodControlHtml}
       `;
     }
 
@@ -2630,6 +2754,7 @@ class App {
       this.state.statsStartDate = `${ay}-03-01`;
       const isLeap = ((ay + 1) % 4 === 0 && ((ay + 1) % 100 !== 0 || (ay + 1) % 400 === 0));
       this.state.statsEndDate = `${ay + 1}-02-${isLeap ? '29' : '28'}`;
+      this.state.auditMonth = 'all';
       this.renderControls();
       this.renderContent();
     }, { signal });
@@ -2641,6 +2766,16 @@ class App {
 
     document.getElementById('statsBanSelect')?.addEventListener('change', (e) => {
       this.state.statsBan = e.target.value;
+      this.renderContent();
+    }, { signal });
+
+    document.getElementById('auditTargetSelect')?.addEventListener('change', (e) => {
+      this.state.auditTarget = e.target.value || 'missing_reason';
+      this.renderContent();
+    }, { signal });
+
+    document.getElementById('auditMonthSelect')?.addEventListener('change', (e) => {
+      this.state.auditMonth = e.target.value || 'all';
       this.renderContent();
     }, { signal });
 
@@ -2722,6 +2857,7 @@ class App {
         }
       );
       html = AttendanceStatsView.render(this._latestStatsResult, {
+        ban: this.state.statsBan,
         subTab: this.state.statsSubTab,
         statusFilter: this.state.statsStatusFilter,
         expandedStudentIds: this.state.expandedStatsStudentIds,
@@ -2746,8 +2882,34 @@ class App {
         }
       );
       html = AttendanceStatsView.renderUnexcused(this._latestUnexcusedResult, {
+        ban: this.state.statsBan,
         statusFilter: this.state.unexcusedStatusFilter,
         expandedStudentIds: this.state.expandedUnexcusedStudentIds,
+        isLoading: !!this._statsLoading,
+        loadError: this._statsLoadError || '',
+        hasQueried
+      });
+    } else if (view === 'audit') {
+      const hasQueried = this.isCurrentStatsQueried();
+      const { startDate, endDate, month } = this.getAuditDateRange();
+      this._latestAuditResult = RollbookModel.calculateAttendanceAuditErrors(
+        allStudents,
+        holidaysMap,
+        this.state.attendanceOverrides,
+        this.state.registryMap,
+        {
+          target: this.state.auditTarget || 'missing_reason',
+          grade: this.state.statsGrade,
+          ban: this.state.statsBan,
+          startDate,
+          endDate,
+          month,
+          todayStr: this.todayInfo.dateStr,
+          includeWithdrawn: this.state.statsIncludeWithdrawn
+        }
+      );
+      html = AttendanceStatsView.renderAudit(this._latestAuditResult, {
+        ban: this.state.statsBan,
         isLoading: !!this._statsLoading,
         loadError: this._statsLoadError || '',
         hasQueried
@@ -2770,7 +2932,7 @@ class App {
       }
     } else if (view === 'absence') {
       this.setupAbsenceRegistryEvents();
-    } else if (view === 'stats' || view === 'unexcused') {
+    } else if (view === 'stats' || view === 'unexcused' || view === 'audit') {
       this.setupAttendanceStatsEvents();
     }
   }
@@ -2778,10 +2940,12 @@ class App {
   setupAttendanceStatsEvents() {
     const container = document.getElementById('appOutput') || document.getElementById('contentContainer');
     if (!container) return;
-    const isUnexcused = this.state.view === 'unexcused';
-    const filterKey = isUnexcused ? 'unexcusedStatusFilter' : 'statsStatusFilter';
+    const view = this.state.view;
+    const isUnexcused = view === 'unexcused';
+    const isAudit = view === 'audit';
+    const filterKey = isAudit ? 'auditErrorTypeFilter' : (isUnexcused ? 'unexcusedStatusFilter' : 'statsStatusFilter');
     const expandedSet = isUnexcused ? this.state.expandedUnexcusedStudentIds : this.state.expandedStatsStudentIds;
-    const activeResult = isUnexcused ? this._latestUnexcusedResult : this._latestStatsResult;
+    const activeResult = isAudit ? this._latestAuditResult : (isUnexcused ? this._latestUnexcusedResult : this._latestStatsResult);
 
     container.querySelectorAll('[data-stats-filter]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2808,6 +2972,47 @@ class App {
       });
     });
 
+    container.querySelectorAll('[data-action="audit-edit-reason"]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.openDailyReasonModal({
+          studentId: btn.dataset.studentId,
+          ban: btn.dataset.ban,
+          num: btn.dataset.num,
+          name: btn.dataset.name,
+          date: btn.dataset.date,
+          reason: btn.dataset.reason || ''
+        });
+      });
+    });
+
+    container.querySelectorAll('[data-action="audit-goto-homeroom"]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const targetBan = parseInt(btn.dataset.ban, 10);
+        const targetDate = String(btn.dataset.date || '').trim();
+        if (!isNaN(targetBan)) {
+          this.state.selectedBans = [targetBan];
+        }
+        if (targetDate) {
+          const ay = RollbookModel.getAcademicYearFromDate(targetDate);
+          if (ay && ay !== this.state.selectedAcademicYear) {
+            this.state.selectedAcademicYear = ay;
+            this.state.weeks = RollbookModel.getAcademicWeeksForYear(ay, this.state.holidaysMap, this.state.calendarEvents);
+          }
+          const matchedWeek = (this.state.weeks || []).find(w =>
+            Array.isArray(w.days) && w.days.some(d => d.dateStr === targetDate)
+          );
+          if (matchedWeek) {
+            this.state.selectedSemester = matchedWeek.semester;
+            this.state.selectedWeekId = matchedWeek.weekId;
+            this.state.currentWeekNum = matchedWeek.weekNum;
+          }
+        }
+        this.switchView('homeroom');
+      });
+    });
+
     document.getElementById('statsIncludeWithdrawnChk')?.addEventListener('change', (e) => {
       this.state.statsIncludeWithdrawn = !!e.target.checked;
       this.renderContent();
@@ -2819,16 +3024,18 @@ class App {
 
     document.getElementById('exportStatsCsvBtn')?.addEventListener('click', () => {
       if (!activeResult) return;
-      const csv = isUnexcused
-        ? AttendanceStatsView.toUnexcusedCsv(activeResult)
-        : AttendanceStatsView.toCsv(activeResult);
+      const csv = isAudit
+        ? AttendanceStatsView.toAuditCsv(activeResult)
+        : (isUnexcused ? AttendanceStatsView.toUnexcusedCsv(activeResult) : AttendanceStatsView.toCsv(activeResult));
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = isUnexcused
-        ? `미인정결석_조회_${this.state.statsStartDate}_${this.state.statsEndDate}.csv`
-        : `교외체험학습_통계_${this.state.statsStartDate}_${this.state.statsEndDate}.csv`;
+      a.download = isAudit
+        ? `출결기록_오류점검_${activeResult.startDate}_${activeResult.endDate}.csv`
+        : (isUnexcused
+            ? `미인정결석_조회_${this.state.statsStartDate}_${this.state.statsEndDate}.csv`
+            : `교외체험학습_통계_${this.state.statsStartDate}_${this.state.statsEndDate}.csv`);
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -3406,13 +3613,19 @@ class App {
 
     const recordsToSave = [];
     const targetPeriods = applyAll ? allPeriods : ['조'];
+    const targetStudent = (this.state.allStudents || []).find(s => String(s.studentId) === String(studentId)) || null;
+    const isExpReasonText = !isClear && !!reasonText &&
+      RollbookModel.classifyApprovedReason(reasonText, '', '', targetStudent) === '인(체험)';
 
     targetPeriods.forEach(p => {
       const key = `${date}_${p}_${studentId}`;
       const existing = this.state.attendanceOverrides.get(key);
-      const nextStatus = isClear
+      let nextStatus = isClear
         ? (existing?.status || '')
         : (chosenStatus || existing?.status || '');
+      if (!isClear && !chosenStatus && isExpReasonText && RollbookModel.isApprovedAttendanceStatus(nextStatus)) {
+        nextStatus = '인(체험)';
+      }
 
       if (!nextStatus && !reasonText) {
         this.state.attendanceOverrides.delete(key);
@@ -3842,7 +4055,7 @@ class App {
         </td>
         <td style="padding: 4px 6px;">${escapeHtml(e.periods.join(','))}</td>
         <td style="padding: 4px 6px;">
-          <input type="text" class="styled-input csv-row-reason" data-idx="${idx}" value="${escapeHtml(e.reason)}" placeholder="${e.reasonMissingWarning ? '예: 대입 면접, 대학 탐방 등' : ''}" style="font-size: 11px; padding: 2px 4px;" />
+          <input type="text" class="styled-input csv-row-reason" data-idx="${idx}" value="${escapeHtml(e.reason)}" placeholder="${e.reasonMissingWarning ? (RollbookModel.isApprovedCsvCategory(e.catText) ? '예: 대입 면접, 대학 탐방 등' : '사유를 입력해 주세요') : ''}" style="font-size: 11px; padding: 2px 4px;" />
         </td>
       </tr>
     `;
@@ -3872,24 +4085,34 @@ class App {
         const entry = entries[idx];
         if (!entry) return;
         entry.reason = inp.value;
-        if (RollbookModel.isApprovedCsvCategory(entry.catText)) {
-          if (inp.value.trim()) {
-            if (!entry.manualStatusEdited) {
-              const matchedStudent = (this.state.allStudents || []).find(s => String(s.studentId) === String(entry.studentId));
-              entry.status = RollbookModel.classifyCsvAttendanceStatus(entry.catText, inp.value, matchedStudent);
-            }
-            const rowEl = inp.closest('tr');
-            const statusSel = rowEl?.querySelector('.csv-row-status');
-            if (statusSel) statusSel.value = entry.status;
-            entry.reasonMissingWarning = false;
-            const stillHasWarn = entry.unknownCategoryWarning || entry.periodFallbackWarning || entry.duplicatePeriodWarning;
-            if (rowEl && entry.matched && !stillHasWarn) rowEl.style.background = '';
-            rowEl?.querySelector('.csv-missing-badge')?.remove();
-          } else if (!entry.inferredSource) {
-            entry.reasonMissingWarning = true;
-          }
-          this._renderCsvPreviewSummary(entries, monthFilter);
+        const trimmed = inp.value.trim();
+        const isApproved = RollbookModel.isApprovedCsvCategory(entry.catText);
+        if (isApproved && trimmed && !entry.manualStatusEdited) {
+          const matchedStudent = (this.state.allStudents || []).find(s => String(s.studentId) === String(entry.studentId));
+          entry.status = RollbookModel.classifyCsvAttendanceStatus(entry.catText, trimmed, matchedStudent);
         }
+
+        const rowEl = inp.closest('tr');
+        const statusSel = rowEl?.querySelector('.csv-row-status');
+        if (statusSel) statusSel.value = entry.status;
+
+        const cleanCat = String(entry.catText || '').replace(/\s+/g, '').trim();
+        entry.pendingMissingWarning = !cleanCat && !trimmed;
+        entry.reasonMissingWarning = !entry.pendingMissingWarning && !trimmed;
+
+        if (!entry.reasonMissingWarning) {
+          rowEl?.querySelector('.csv-missing-badge')?.remove();
+        } else if (entry.matched && rowEl && !rowEl.querySelector('.csv-missing-badge')) {
+          const catTd = rowEl.children?.[2];
+          if (catTd) {
+            catTd.insertAdjacentHTML('beforeend', makeBadge('사유 미입력 확인', '#fef3c7', '#b45309', 'csv-missing-badge'));
+          }
+        }
+        const stillHasWarn = entry.reasonMissingWarning || entry.pendingMissingWarning || entry.unknownCategoryWarning || entry.periodFallbackWarning || entry.duplicatePeriodWarning;
+        if (rowEl && entry.matched) {
+          rowEl.style.background = stillHasWarn ? '#fffbeb' : '';
+        }
+        this._renderCsvPreviewSummary(entries, monthFilter);
       });
     });
   }
@@ -3955,7 +4178,15 @@ class App {
 
     try {
       if (recordsToSave.length > 0) {
-        await SheetAPI.saveAttendanceRecords(recordsToSave);
+        await SheetAPI.saveAttendanceRecords(recordsToSave, {
+          maxRetries: 2,
+          onRetry: ({ retryAttempt, maxRetries }) => {
+            this._setCsvModalSaveUi(
+              'saving',
+              `☁️ 네트워크 지연으로 다시 저장 시도 중... (${retryAttempt}/${maxRetries})`
+            );
+          }
+        });
       }
 
       deleteKeys.forEach(k => this.state.attendanceOverrides.delete(k));

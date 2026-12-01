@@ -13,16 +13,20 @@ function formatDays(val) {
 /**
  * 출결 DB 조회 중 모달 또는 오류 배너 렌더링
  */
-function renderLoadingModalOrError(isLoading, loadError, startDate, endDate, description) {
+function renderLoadingModalOrError(isLoading, loadError, startDate, endDate, description, ban = 'all') {
   if (isLoading) {
+    const waitNotice = String(ban || 'all') === 'all'
+      ? '전체 학생 조회 시 데이터 양에 따라 시간이 오래 걸릴 수 있습니다. 완료될 때까지 화면을 닫지 말고 기다려 주세요.'
+      : '출결 데이터를 불러오는 동안 완료될 때까지 잠시만 기다려 주세요.';
     return `
       <div id="statsLoadingModal" class="no-print" role="dialog" aria-modal="true" aria-label="출결 DB 불러오는 중" style="position:fixed;inset:0;background:rgba(15,23,42,0.45);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;z-index:9999;padding:16px;">
-        <div style="background:#ffffff;border-radius:16px;padding:28px 34px;box-shadow:0 20px 45px rgba(15,23,42,0.25);border:1px solid #e2e8f0;max-width:380px;width:100%;display:flex;flex-direction:column;align-items:center;gap:14px;text-align:center;">
+        <div style="background:#ffffff;border-radius:16px;padding:28px 34px;box-shadow:0 20px 45px rgba(15,23,42,0.25);border:1px solid #e2e8f0;max-width:400px;width:100%;display:flex;flex-direction:column;align-items:center;gap:14px;text-align:center;">
           <div style="width:48px;height:48px;border:4px solid #e2e8f0;border-top-color:#0d9488;border-radius:50%;animation:spin 0.8s linear infinite;"></div>
           <div>
             <div style="font-size:15px;font-weight:800;color:#0f172a;margin-bottom:4px;">출결 DB를 불러오는 중입니다...</div>
             <div style="font-size:12.5px;color:#475569;font-weight:600;">${escapeHtml(startDate)} ~ ${escapeHtml(endDate)}</div>
             <div style="font-size:12px;color:#64748b;margin-top:4px;">${escapeHtml(description)}</div>
+            <div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:11.5px;line-height:1.45;font-weight:600;">⏳ ${escapeHtml(waitNotice)}</div>
           </div>
         </div>
       </div>
@@ -66,7 +70,8 @@ export const AttendanceStatsView = {
       loadError,
       startDate,
       endDate,
-      '선택한 학급의 교외체험학습 내역을 집계하고 있습니다.'
+      '선택한 학급의 교외체험학습 내역을 집계하고 있습니다.',
+      options.ban
     );
 
     if (!hasQueried && !isLoading) {
@@ -337,7 +342,8 @@ export const AttendanceStatsView = {
       loadError,
       startDate,
       endDate,
-      '선택한 학급의 미인정 출결 내역을 집계하고 있습니다.'
+      '선택한 학급의 미인정 출결 내역을 집계하고 있습니다.',
+      options.ban
     );
 
     if (!hasQueried && !isLoading) {
@@ -585,6 +591,236 @@ export const AttendanceStatsView = {
         r.earlyLeaveCount,
         r.classSkippedCount,
         detailStr
+      ].map(esc).join(','));
+    });
+
+    return '\uFEFF' + lines.join('\r\n');
+  },
+
+  /**
+   * 출결기록 오류점검 화면 렌더링 (세부 타겟 드롭다운별 집중 점검)
+   */
+  renderAudit(auditResult, options = {}) {
+    const isLoading = !!options.isLoading;
+    const loadError = String(options.loadError || '').trim();
+    const hasQueried = options.hasQueried !== false;
+
+    const { target = 'missing_reason', startDate, endDate, monthFilter, includeWithdrawn, summary, rows } = auditResult;
+    const targetMetaMap = {
+      missing_reason: {
+        title: '구분 있음 · 사유 누락',
+        hint: '교시별 출결 구분(병·미·기·인 등)은 체크되어 있으나 일일 사유가 비어 있는 기록만 집중 점검합니다.',
+        emptyOk: '✅ 선택한 조건에서 구분 체크 후 사유가 누락된 오류가 없습니다.',
+        badgeClass: 'stats-badge-over',
+        rowClass: 'row-over'
+      },
+      pending_missing: {
+        title: "구분·사유 모두 미입력 ('미' 임시표시)",
+        hint: "NEIS 업로드 시 결시교시만 있고 출결구분·사유가 모두 공란('미(미입력)')인 기록만 빠르게 조회합니다.",
+        emptyOk: '✅ 선택한 조건에서 구분·사유가 미입력된 오류가 없습니다.',
+        badgeClass: 'stats-badge-near',
+        rowClass: 'row-near'
+      },
+      approved_review: {
+        title: '인(체험)·인(공결) 세부 분류 의심',
+        hint: "인(체험) 내 공결/미인정 키워드 혼입, 체험 사유 공란, 출석인정('인(기타)'/'인') 미확정 기록을 점검합니다.",
+        emptyOk: '✅ 선택한 조건에서 출석인정 세부 분류 의심 항목이 없습니다.',
+        badgeClass: 'stats-badge-near',
+        rowClass: 'row-near'
+      },
+      withdrawn_after: {
+        title: '제적(자퇴·전출·유예)일 이후 출결 잔존',
+        hint: '자퇴·전출·유예 변동일 이후 날짜에 잘못 남아 있는 출결 체크 기록만 조회합니다.',
+        emptyOk: '✅ 선택한 조건에서 학적 변동일 이후 남아 있는 출결 기록이 없습니다.',
+        badgeClass: 'stats-badge-over',
+        rowClass: 'row-over'
+      }
+    };
+    const meta = targetMetaMap[target] || targetMetaMap.missing_reason;
+    const periodLabel = monthFilter && monthFilter !== 'all'
+      ? `${monthFilter.replace('-', '년 ')}월 (${startDate} ~ ${endDate})`
+      : `전체 월 (${startDate} ~ ${endDate})`;
+
+    const loadingOrErrorHtml = renderLoadingModalOrError(
+      isLoading,
+      loadError,
+      startDate,
+      endDate,
+      `[${meta.title}] 항목을 집중 점검하고 있습니다.`,
+      options.ban
+    );
+
+    if (!hasQueried && !isLoading) {
+      return `
+        <div class="print-page a4-landscape stats-page">
+          <div class="page-header">
+            <div class="page-title-group">
+              <h2 class="page-title">🔎 출결기록 오류점검 · ${escapeHtml(meta.title)}</h2>
+              <span class="page-period-tag">${escapeHtml(periodLabel)}</span>
+            </div>
+          </div>
+          ${loadingOrErrorHtml}
+          <div style="padding: 48px 20px; text-align: center; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 12px; color: #475569;">
+            <div style="font-size: 28px; margin-bottom: 8px;">🔍</div>
+            <div style="font-size: 14px; font-weight: 700; color: #1e293b; margin-bottom: 4px;">상단에서 <strong>점검 항목 · 학년 · 학급 · 조회 월</strong>을 선택한 뒤 <strong>[조회]</strong> 버튼을 눌러주세요.</div>
+            <div style="font-size: 12.5px; color: #64748b;">${escapeHtml(meta.hint)}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    const headerNoticeHtml = `
+      <div class="stats-subtabs no-print">
+        <span class="stats-subtab-hint">💡 <strong>${escapeHtml(meta.title)}</strong>: ${escapeHtml(meta.hint)}</span>
+      </div>
+    `;
+
+    const kpiHtml = `
+      <div class="stats-kpi-grid">
+        <div class="kpi-card stats-kpi-card ${summary.totalErrors > 0 ? 'kpi-alert kpi-absence' : ''}">
+          <div class="kpi-label">선택 항목 점검 결과 (${escapeHtml(meta.title)})</div>
+          <div class="kpi-value" style="color:${summary.totalErrors > 0 ? '#b91c1c' : '#15803d'};">${summary.totalErrors} <span class="kpi-unit">건</span></div>
+          <div class="kpi-sub">해당 학생 <strong>${summary.affectedStudentCount}명</strong> · 조회 대상 ${summary.currentEnrolledCount}명${includeWithdrawn && summary.withdrawnCount > 0 ? ` (+제적 ${summary.withdrawnCount}명)` : ''}</div>
+        </div>
+        <div class="kpi-card stats-kpi-card">
+          <div class="kpi-label">집중 스캔 효율화</div>
+          <div class="kpi-value">${(summary.loadedOverridesInPeriod || 0).toLocaleString()} <span class="kpi-unit">행</span></div>
+          <div class="kpi-sub">기간 내 로드된 타겟 후보 행만 검사 · <strong>[✏️ 사유 입력]</strong>으로 바로 수정 가능</div>
+        </div>
+      </div>
+    `;
+
+    const withdrawnToggleHtml = target === 'withdrawn_after'
+      ? ''
+      : `
+          <label class="stats-withdrawn-toggle" title="자퇴·전출·유예 학생을 점검 대상에 포함합니다">
+            <input type="checkbox" id="statsIncludeWithdrawnChk" ${includeWithdrawn ? 'checked' : ''} />
+            <span>제적생 포함하기 (${summary.withdrawnCount}명)</span>
+          </label>
+        `;
+
+    const filterBarHtml = `
+      <div class="stats-table-toolbar no-print">
+        <div class="stats-filter-pills">
+          <span style="font-size:12.5px;font-weight:700;color:#334155;">점검 목록 총 <strong>${(rows || []).length}건</strong></span>
+        </div>
+        <div class="stats-toolbar-actions">
+          ${withdrawnToggleHtml}
+          <button type="button" id="exportStatsCsvBtn" class="btn btn-secondary stats-export-btn">
+            📥 CSV 다운로드
+          </button>
+        </div>
+      </div>
+    `;
+
+    const visibleRows = rows || [];
+    const bodyRowsHtml = visibleRows.length === 0
+      ? `<tr><td colspan="9" style="padding: 36px; color: #15803d; font-weight: 700;">${escapeHtml(meta.emptyOk)}</td></tr>`
+      : visibleRows.map((r, idx) => {
+          const withdrawnBadge = r.isWithdrawn ? '<span class="stats-withdrawn-badge" style="margin-left:4px;">제적</span>' : '';
+          return `
+            <tr class="${meta.rowClass}">
+              <td>${idx + 1}</td>
+              <td>${escapeHtml(`${r.grade}학년 ${r.ban}반`)}</td>
+              <td class="col-id-num">${r.num}번 <span style="color:#64748b;font-size:11px;">(${escapeHtml(r.studentId)})</span></td>
+              <td class="col-name"><strong>${escapeHtml(r.name)}</strong>${withdrawnBadge}</td>
+              <td>${escapeHtml(r.date)}${r.dayOfWeek ? ` <span style="color:#64748b;">(${escapeHtml(r.dayOfWeek)})</span>` : ''}</td>
+              <td><strong>${escapeHtml(r.periodsLabel)}</strong> <span style="color:#64748b;font-size:11px;">(${r.periodCount}교시)</span></td>
+              <td><span class="stats-detail-status">${escapeHtml(r.statusLabel)}</span></td>
+              <td title="${escapeHtml(r.errorDetail)}">
+                <span class="stats-badge ${meta.badgeClass}">${escapeHtml(r.errorLabel || meta.title)}</span>
+                ${r.reason ? `<div style="font-size:11px;color:#475569;margin-top:2px;">사유: ${escapeHtml(r.reason)}</div>` : ''}
+              </td>
+              <td class="no-print" style="white-space:nowrap;">
+                <button type="button"
+                  class="btn btn-secondary"
+                  data-action="audit-edit-reason"
+                  data-student-id="${escapeHtml(r.studentId)}"
+                  data-ban="${escapeHtml(String(r.ban))}"
+                  data-num="${escapeHtml(String(r.num))}"
+                  data-name="${escapeHtml(r.name)}"
+                  data-date="${escapeHtml(r.date)}"
+                  data-reason="${escapeHtml(r.reason || '')}"
+                  style="padding: 3px 8px; font-size: 11px; margin-right: 4px;"
+                  title="해당 일자 사유 입력·수정 모달 열기">✏️ 사유 입력</button>
+                <button type="button"
+                  class="btn btn-secondary"
+                  data-action="audit-goto-homeroom"
+                  data-ban="${escapeHtml(String(r.ban))}"
+                  data-date="${escapeHtml(r.date)}"
+                  style="padding: 3px 8px; font-size: 11px;"
+                  title="해당 반·주차 원적학급 출석부로 이동">🏫 출석부</button>
+              </td>
+            </tr>
+          `;
+        }).join('');
+
+    return `
+      <div class="print-page a4-landscape stats-page">
+        <div class="page-header">
+          <div class="page-title-group">
+            <h2 class="page-title">🔎 출석 통계 · 출결기록 오류점검 (${escapeHtml(meta.title)})</h2>
+            <span class="page-period-tag">${escapeHtml(periodLabel)}</span>
+          </div>
+          <div class="page-meta">
+            <span class="meta-item">오류 <strong>${summary.totalErrors}건</strong> (${summary.affectedStudentCount}명)</span>
+            <span class="meta-item print-timestamp"></span>
+          </div>
+        </div>
+
+        ${loadingOrErrorHtml}
+        ${headerNoticeHtml}
+        ${kpiHtml}
+        ${filterBarHtml}
+
+        <div class="stats-table-wrap">
+          <table class="stats-table">
+            <thead>
+              <tr>
+                <th>연번</th>
+                <th>학년·학급</th>
+                <th>번호·학번</th>
+                <th>성명</th>
+                <th>일자</th>
+                <th>체크 교시</th>
+                <th>출결 상태</th>
+                <th>오류 내용</th>
+                <th class="no-print">조치</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${bodyRowsHtml}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  },
+
+  /**
+   * 출결기록 오류점검 결과를 엑셀 호환 CSV 문자열로 변환
+   */
+  toAuditCsv(auditResult) {
+    const headers = ['연번', '학년', '반', '번호', '학번', '성명', '일자', '요일', '체크교시', '교시수', '출결상태', '사유', '오류유형', '오류설명'];
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const lines = [headers.map(esc).join(',')];
+
+    (auditResult?.rows || []).forEach((r, idx) => {
+      lines.push([
+        idx + 1,
+        r.grade,
+        r.ban,
+        r.num,
+        r.studentId,
+        r.name,
+        r.date,
+        r.dayOfWeek,
+        r.periodsLabel,
+        r.periodCount,
+        r.statusLabel,
+        r.reason || '',
+        r.errorLabel || r.errorType,
+        r.errorDetail
       ].map(esc).join(','));
     });
 

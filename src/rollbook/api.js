@@ -130,7 +130,55 @@ export const SheetAPI = {
     const secretToken = getRollbookSecretToken() || null;
 
     const quoteOrVal = (v) => `"${String(v).replace(/"/g, '')}"`;
-    const runRpcQuery = async (applyFilter) => {
+    const isAuthError = (err) => !!(
+      err && (err.code === '42501' || String(err.message || '').includes('rollbook_unauthorized'))
+    );
+
+    const runWithConcurrency = async (items, concurrency, worker) => {
+      if (!items.length) return [];
+      const results = new Array(items.length);
+      let cursor = 0;
+      const workerCount = Math.min(Math.max(1, concurrency), items.length);
+      await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (cursor < items.length) {
+          const idx = cursor++;
+          results[idx] = await worker(items[idx], idx);
+        }
+      }));
+      return results.flat();
+    };
+
+    const splitDateRangeByMonth = (fromStr, toStr) => {
+      const mFrom = /^(\d{4})-(\d{2})-(\d{2})$/.exec(fromStr);
+      const mTo = /^(\d{4})-(\d{2})-(\d{2})$/.exec(toStr);
+      if (!mFrom || !mTo || fromStr >= toStr) return [[fromStr, toStr]];
+
+      const chunks = [];
+      let y = Number(mFrom[1]);
+      let m = Number(mFrom[2]);
+      const endY = Number(mTo[1]);
+      const endM = Number(mTo[2]);
+      const pad2 = (n) => String(n).padStart(2, '0');
+
+      while (y < endY || (y === endY && m <= endM)) {
+        const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        const monthStart = `${y}-${pad2(m)}-01`;
+        const monthEnd = `${y}-${pad2(m)}-${pad2(lastDay)}`;
+        const chunkStart = monthStart < fromStr ? fromStr : monthStart;
+        const chunkEnd = monthEnd > toStr ? toStr : monthEnd;
+        if (chunkStart <= chunkEnd) {
+          chunks.push([chunkStart, chunkEnd]);
+        }
+        m += 1;
+        if (m > 12) {
+          m = 1;
+          y += 1;
+        }
+      }
+      return chunks.length > 0 ? chunks : [[fromStr, toStr]];
+    };
+
+    const runRpcQuery = async (rangeStart, rangeEnd, buildFilter = null) => {
       const rows = [];
       const PAGE_SIZE = 1000;
       let offset = 0;
@@ -138,22 +186,13 @@ export const SheetAPI = {
       while (true) {
         let query = supabase
           .rpc('get_rollbook_records', {
-            p_start_date: sDate,
-            p_end_date: eDate,
+            p_start_date: rangeStart,
+            p_end_date: rangeEnd,
             p_secret_token: secretToken
           });
 
-        if (applyFilter) {
-          if (banFilter) {
-            const banVariants = [banFilter, `${banFilter}반`];
-            const parts = [`ban.in.(${banVariants.map(quoteOrVal).join(',')})`];
-            if (studentIds.length > 0) {
-              parts.push(`student_id.in.(${studentIds.map(quoteOrVal).join(',')})`);
-            }
-            query = query.or(parts.join(','));
-          } else if (statusMode === 'experience') {
-            query = query.or('status.ilike.*체험*,status.eq.체,period.eq.사유');
-          }
+        if (typeof buildFilter === 'function') {
+          query = buildFilter(query);
         }
 
         const { data, error } = await query.range(offset, offset + PAGE_SIZE - 1);
@@ -170,6 +209,14 @@ export const SheetAPI = {
       }
 
       return rows;
+    };
+
+    const fetchRangeByMonthChunks = (buildFilter = null) => {
+      const chunks = splitDateRangeByMonth(sDate, eDate);
+      if (chunks.length <= 1) {
+        return runRpcQuery(sDate, eDate, buildFilter);
+      }
+      return runWithConcurrency(chunks, 4, ([cs, ce]) => runRpcQuery(cs, ce, buildFilter));
     };
 
     const filterRowsInJs = (rows) => {
@@ -189,19 +236,182 @@ export const SheetAPI = {
       });
     };
 
-    const hasServerFilter = !!(banFilter || statusMode === 'experience');
-    if (hasServerFilter) {
-      try {
-        return await runRpcQuery(true);
-      } catch (err) {
-        if (err && (err.code === '42501' || String(err.message || '').includes('rollbook_unauthorized'))) {
-          throw err;
+    const dedupeRows = (rows) => {
+      const byKey = new Map();
+      rows.forEach((r) => {
+        if (!r) return;
+        const key = r.record_key || `${r.record_date || ''}_${r.period || ''}_${r.student_id || ''}`;
+        if (key) byKey.set(key, r);
+      });
+      return Array.from(byKey.values());
+    };
+
+    const extractCandidateIds = (rows, seedIds = [], rowFilter = null) => {
+      const idSet = new Set(seedIds);
+      rows.forEach((r) => {
+        if (!r || (typeof rowFilter === 'function' && !rowFilter(r))) return;
+        const sid = String(r.student_id || '').trim();
+        if (sid) {
+          idSet.add(sid);
+          return;
         }
+        const keyParts = String(r.record_key || '').split('_');
+        if (keyParts.length >= 3) {
+          const parsedId = keyParts.slice(2).join('_').trim();
+          if (parsedId) idSet.add(parsedId);
+        }
+      });
+      return Array.from(idSet);
+    };
+
+    const applyBanOrFilter = banFilter
+      ? (query) => {
+          const banVariants = [banFilter, `${banFilter}반`];
+          const parts = [`ban.in.(${banVariants.map(quoteOrVal).join(',')})`];
+          if (studentIds.length > 0) {
+            parts.push(`student_id.in.(${studentIds.map(quoteOrVal).join(',')})`);
+          }
+          return query.or(parts.join(','));
+        }
+      : null;
+
+    const combineFilters = (extraFilter) => {
+      if (!applyBanOrFilter && !extraFilter) return null;
+      return (query) => {
+        let q = applyBanOrFilter ? applyBanOrFilter(query) : query;
+        if (extraFilter) q = extraFilter(q);
+        return q;
+      };
+    };
+
+    const fetchStudentChunks = async (ids) => {
+      const ID_CHUNK_SIZE = 40;
+      const idChunks = [];
+      for (let i = 0; i < ids.length; i += ID_CHUNK_SIZE) {
+        idChunks.push(ids.slice(i, i + ID_CHUNK_SIZE));
+      }
+      return runWithConcurrency(
+        idChunks,
+        4,
+        (chunk) => runRpcQuery(sDate, eDate, (query) => query.in('student_id', chunk))
+      );
+    };
+
+    const fetchTwoStepCandidates = async (step1Filter, seedIds = [], step1RowKeep = null) => {
+      const combinedStep1 = combineFilters(step1Filter);
+      const step1Rows = banFilter
+        ? await runRpcQuery(sDate, eDate, combinedStep1)
+        : await fetchRangeByMonthChunks(combinedStep1);
+
+      const candidateIds = extractCandidateIds(step1Rows, seedIds, step1RowKeep);
+      if (candidateIds.length === 0) return [];
+
+      if (candidateIds.length > 120) {
+        const allRows = banFilter
+          ? await runRpcQuery(sDate, eDate, applyBanOrFilter)
+          : await fetchRangeByMonthChunks(null);
+        return filterRowsInJs(allRows);
+      }
+
+      const studentRows = await fetchStudentChunks(candidateIds);
+      return dedupeRows([...step1Rows, ...studentRows]);
+    };
+
+    if (!banFilter && statusMode === 'unexcused') {
+      try {
+        // 1단계: 미인정('미', '미인정', '무단') 출결이 1건이라도 있는 학생 ID만 전체 기간에서 추출
+        // 2단계: 같은 날짜 내 다른 사유(병·인·기 등)와 합산 판정하기 위해 해당 학생들의 전체 출결만 조회
+        return await fetchTwoStepCandidates(
+          (query) => query.or('status.eq.미,status.ilike.*미인정*,status.ilike.*무단*'),
+          studentIds
+        );
+      } catch (err) {
+        if (isAuthError(err)) throw err;
+        console.warn('Unexcused 2-step RPC query failed, falling back to full RPC:', err);
+      }
+    }
+
+    if (statusMode === 'audit_missing_reason') {
+      try {
+        // 1단계: 구분은 체크되어 있는데('' / '출석' 아님) 사유가 비어 있는 후보 행만 서버 필터링
+        // 2단계: 같은 날짜 다른 교시('조' 등)에 사유가 있는지 확인하기 위해 후보 학생 기록만 재조회
+        return await fetchTwoStepCandidates(
+          (query) => query
+            .or(`reason.is.null,reason.eq.${quoteOrVal('')},reason.eq.${quoteOrVal('-')}`)
+            .neq('status', '')
+            .neq('status', '출석')
+            .neq('status', '미(미입력)')
+            .neq('status', '미입력'),
+          [],
+          (r) => {
+            const st = String(r.status || '').replace(/\s+/g, '').trim();
+            return st !== '미(미입력)' && st !== '미입력' && !/^(창|자|동|봉|진|현)$/.test(st);
+          }
+        );
+      } catch (err) {
+        if (isAuthError(err)) throw err;
+        console.warn('Audit missing-reason 2-step RPC query failed, falling back to full RPC:', err);
+      }
+    }
+
+    if (statusMode === 'audit_withdrawn_after') {
+      if (studentIds.length === 0) return [];
+      try {
+        return await fetchStudentChunks(studentIds);
+      } catch (err) {
+        if (isAuthError(err)) throw err;
+        console.warn('Audit withdrawn-after RPC query failed, falling back to full RPC:', err);
+      }
+    }
+
+    if (!banFilter && statusMode === 'experience') {
+      try {
+        const expFilter = (query) => query.or(
+          'status.ilike.*체험*,status.eq.체,period.eq.사유,' +
+          'reason.ilike.*체험*,reason.ilike.*교외*,reason.ilike.*가족*,reason.ilike.*탐방*,' +
+          'reason.ilike.*견학*,reason.ilike.*투어*,reason.ilike.*답사*,reason.ilike.*여행*,' +
+          'reason.ilike.*현장학습*,reason.ilike.*친척방문*,reason.ilike.*고향방문*'
+        );
+        const step1Rows = await fetchRangeByMonthChunks(expFilter);
+        // '인(생리)' 등으로 체크되고 사유('조' 등)만 체험학습인 학생이 있으면 해당 학생의 전체 교시만 추가 조회
+        const reasonCandidateIds = extractCandidateIds(step1Rows, [], (r) => {
+          const st = String(r.status || '').replace(/\s+/g, '').trim();
+          return !st.includes('체험') && st !== '체';
+        });
+        if (reasonCandidateIds.length === 0) return step1Rows;
+        if (reasonCandidateIds.length > 120) {
+          return await fetchRangeByMonthChunks(null);
+        }
+        const extraRows = await fetchStudentChunks(reasonCandidateIds);
+        return dedupeRows([...step1Rows, ...extraRows]);
+      } catch (err) {
+        if (isAuthError(err)) throw err;
+        console.warn('Experience filtered RPC query failed, falling back to full RPC:', err);
+      }
+    }
+
+    const singleStatusFilterMap = {
+      audit_pending_missing: (query) => query.or('status.ilike.*미입력*'),
+      audit_approved_review: (query) => query.or('status.ilike.*인(*,status.ilike.*체험*,status.ilike.*공결*,status.eq.체,status.eq.인')
+    };
+
+    const targetStatusFilter = banFilter && statusMode === 'experience'
+      ? null
+      : (singleStatusFilterMap[statusMode] || null);
+    const serverFilter = combineFilters(targetStatusFilter);
+
+    if (serverFilter) {
+      try {
+        return banFilter
+          ? await runRpcQuery(sDate, eDate, serverFilter)
+          : await fetchRangeByMonthChunks(serverFilter);
+      } catch (err) {
+        if (isAuthError(err)) throw err;
         console.warn('Filtered RPC query failed, falling back to full RPC + JS filter:', err);
       }
     }
 
-    const allRows = await runRpcQuery(false);
+    const allRows = await fetchRangeByMonthChunks(null);
     return filterRowsInJs(allRows);
   },
 
@@ -422,10 +632,11 @@ export const SheetAPI = {
   },
 
   /**
-   * Save attendance override records to Supabase via secure RPC (deduplicated & chunked)
+   * Save attendance override records to Supabase via secure RPC (deduplicated, chunked & auto-retried)
    * @param {Array|Object} records [{ key, date, period, studentId, ban, num, name, room, status, reason, docSubmitted, action }]
+   * @param {Object} [options] { maxRetries=2, retryDelayMs=600, onRetry }
    */
-  async saveAttendanceRecords(records) {
+  async saveAttendanceRecords(records, options = {}) {
     if (!supabase) {
       throw new Error('Supabase 클라이언트가 초기화되지 않았습니다.');
     }
@@ -444,19 +655,59 @@ export const SheetAPI = {
 
     const secretToken = getRollbookSecretToken() || null;
     const CHUNK_SIZE = 200;
+    const maxRetries = Number.isInteger(options.maxRetries) ? Math.max(0, options.maxRetries) : 2;
+    const retryDelayMs = Number.isFinite(options.retryDelayMs) ? Math.max(0, options.retryDelayMs) : 600;
+    const onRetry = typeof options.onRetry === 'function' ? options.onRetry : null;
+    const totalChunks = Math.ceil(list.length / CHUNK_SIZE);
+
+    const saveChunkWithRetry = async (chunk, chunkIndex) => {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        let caughtErr = null;
+        let rpcResult = null;
+        try {
+          rpcResult = await supabase.rpc('save_rollbook_records', {
+            p_records: chunk,
+            p_secret_token: secretToken
+          });
+          if (rpcResult && rpcResult.error) {
+            caughtErr = rpcResult.error;
+          }
+        } catch (err) {
+          caughtErr = err;
+        }
+
+        if (!caughtErr) {
+          return rpcResult?.data || null;
+        }
+
+        const rawMsg = String(caughtErr.message || caughtErr || '').trim();
+        const isAuthError = caughtErr.code === '42501' || rawMsg.includes('rollbook_unauthorized');
+        const finalError = new Error(`출결기록 저장 실패: ${rawMsg || '권한 또는 네트워크 오류'}`);
+        finalError.code = caughtErr.code;
+
+        if (isAuthError || attempt >= maxRetries) {
+          throw finalError;
+        }
+
+        const retryAttempt = attempt + 1;
+        console.warn(`saveAttendanceRecords chunk ${chunkIndex + 1}/${totalChunks} failed (retrying ${retryAttempt}/${maxRetries}):`, rawMsg);
+        if (onRetry) {
+          onRetry({ retryAttempt, maxRetries, chunkIndex, totalChunks, error: finalError });
+        }
+        if (retryDelayMs > 0) {
+          await new Promise(resolve => setTimeout(resolve, retryDelayMs * retryAttempt));
+        }
+      }
+      return null;
+    };
+
     let totalUpserted = 0;
     let totalDeleted = 0;
 
     for (let i = 0; i < list.length; i += CHUNK_SIZE) {
       const chunk = list.slice(i, i + CHUNK_SIZE);
-      const { data, error } = await supabase.rpc('save_rollbook_records', {
-        p_records: chunk,
-        p_secret_token: secretToken
-      });
-
-      if (error) {
-        throw new Error(`출결기록 저장 실패: ${error.message || '권한 또는 네트워크 오류'}`);
-      }
+      const chunkIndex = Math.floor(i / CHUNK_SIZE);
+      const data = await saveChunkWithRetry(chunk, chunkIndex);
       if (data && typeof data === 'object') {
         totalUpserted += Number(data.upserted || 0);
         totalDeleted += Number(data.deleted || 0);
