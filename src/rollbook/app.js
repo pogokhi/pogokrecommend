@@ -4,38 +4,59 @@
 
 import { SheetAPI } from './api.js';
 import { RollbookModel, AcademicConfig, escapeHtml } from './models.js';
+import { fetchAdmissionCalendarData } from '../services/admissionCalendarService.js';
+import defaultCalendarData from '../data/admissionCalendarDefault.json';
 import { MovingRollbookView } from './views/movingRollbook.js';
 import { HomeroomRollbookView } from './views/homeroomRollbook.js';
 import { LunchCalendarView } from './views/lunchCalendar.js';
 import { StudentFinderView } from './views/studentFinder.js';
 import { TodayDashboardView } from './views/todayDashboard.js';
 import { AbsenceRegistryView } from './views/absenceRegistry.js';
+import { AttendanceStatsView } from './views/attendanceStats.js';
 
 class App {
   constructor() {
     const autoMonth = RollbookModel.getCurrentLunchMonth();
     const detectedYear = RollbookModel.getAcademicYearForDate();
     const autoAcademicYear = [2026, 2027, 2028].includes(detectedYear) ? detectedYear : 2026;
-    const initialWeeks = RollbookModel.getAcademicWeeksForYear(autoAcademicYear);
+    let initialCalendarEvents = Array.isArray(defaultCalendarData?.academicEvents) ? defaultCalendarData.academicEvents : [];
+    try {
+      const cachedCal = JSON.parse(localStorage.getItem('pcm_admission_calendar_cache_v10') || 'null');
+      if (cachedCal && Array.isArray(cachedCal.academicEvents) && cachedCal.academicEvents.length > 0) {
+        initialCalendarEvents = cachedCal.academicEvents;
+      }
+    } catch {}
+    const initialWeeks = RollbookModel.getAcademicWeeksForYear(autoAcademicYear, null, initialCalendarEvents);
     const todayWeekObj = initialWeeks.find(w => w.isCurrent) || initialWeeks[0];
 
     this.autoAcademicYear = autoAcademicYear;
     this.autoSemester = todayWeekObj ? todayWeekObj.semester : '1';
-    this.autoCalMonth = todayWeekObj ? todayWeekObj.month : (new Date().getMonth() + 1);
     this.autoWeekId = todayWeekObj ? todayWeekObj.weekId : '';
     this.autoWeek = todayWeekObj ? todayWeekObj.weekNum : RollbookModel.getCurrentWeekNum();
-    this.todayInfo = RollbookModel.getTodayInfo();
+    this.todayInfo = RollbookModel.getTodayInfo(null, null, initialCalendarEvents);
 
+    this.loadedAcademicYears = new Set();
+    this.loadedDateRanges = [];
+    this._loadedBanQueries = new Set();
+    this._queriedStatsKeys = new Set();
     this.state = {
       view: 'homeroom', // 'moving' | 'homeroom' | 'lunch' | 'finder' | 'today' | 'absence'
       absenceFilters: { grade: '3', ban: '', num: '', name: '', month: '', printStatus: 'all' },
       absenceRegistryRecords: [],
       registryMap: new Map(),
       allStudents: [],
-      holidaysMap: { fullDayEvents: {}, periodOverrides: {} },
+      holidaysMap: {
+        fullDayEvents: {},
+        schoolEvents: {},
+        nonSchoolHolidays: {},
+        fullDayClassRules: {},
+        lunchOverrides: {},
+        periodOverrides: {},
+        hasExplicitHolidayCol: false
+      },
+      calendarEvents: initialCalendarEvents,
       selectedAcademicYear: autoAcademicYear,
       selectedSemester: this.autoSemester,
-      selectedCalMonth: this.autoCalMonth,
       selectedWeekId: this.autoWeekId,
       weeks: initialWeeks,
       currentWeekNum: this.autoWeek,
@@ -45,6 +66,19 @@ class App {
       selectedLunchYear: autoMonth.year,
       selectedLunchMonth: autoMonth.month,
       showSpecialStudents: false, // 디폴트: 특수학생 표시하지 않음
+      experienceLimitDays: 20,
+      academicDays: 190,
+      statsSubTab: 'experience',
+      statsAcademicYear: autoAcademicYear,
+      statsGrade: 'all',
+      statsBan: 'all',
+      statsStartDate: `${autoAcademicYear}-03-01`,
+      statsEndDate: `${autoAcademicYear + 1}-02-28`,
+      statsStatusFilter: 'all',
+      unexcusedStatusFilter: 'all',
+      statsIncludeWithdrawn: false,
+      expandedStatsStudentIds: new Set(),
+      expandedUnexcusedStudentIds: new Set(),
       attendanceOverrides: new Map(), // key -> override record
       finderQuery: '',
       isLive: false,
@@ -78,17 +112,79 @@ class App {
     this.renderContent();
   }
 
-  async loadData() {
+  async loadData(forceRefresh = false) {
     this.showLoading(true);
     try {
-      const { attendanceCsv, holidaysCsv, recordsCsv, registryCsv, isLive, timestamp } = await SheetAPI.loadAllData();
+      const targetYear = this.state.selectedAcademicYear;
+      const weekObj = this.state.weeks.find(w => w.weekId === this.state.selectedWeekId)
+        || this.state.weeks.find(w => w.weekId === this.autoWeekId)
+        || this.state.weeks[0];
+
+      let initStart = weekObj && weekObj.days && weekObj.days[0] ? weekObj.days[0].dateStr : this.todayInfo.dateStr;
+      let initEnd = weekObj && weekObj.days && weekObj.days[4] ? weekObj.days[4].dateStr : this.todayInfo.dateStr;
+
+      if (this.state.view === 'today') {
+        initStart = this.todayInfo.dateStr;
+        initEnd = this.todayInfo.dateStr;
+      }
+
+      const [{ attendanceCsv, holidaysCsv, attendanceRecords, experienceLimitDays, academicDays, fromSheetCache, registryCsv, isLive, timestamp }, calData] = await Promise.all([
+        SheetAPI.loadAllData({
+          academicYear: targetYear,
+          startDate: initStart,
+          endDate: initEnd,
+          forceRefresh
+        }),
+        fetchAdmissionCalendarData({ forceRefresh }).catch(() => null)
+      ]);
+
+      if (calData && Array.isArray(calData.academicEvents) && calData.academicEvents.length > 0) {
+        this.state.calendarEvents = calData.academicEvents;
+      }
+
+      this._lastAttendanceCsv = attendanceCsv;
+      this._lastHolidaysCsv = holidaysCsv;
+
       const attRows = SheetAPI.parseCsv(attendanceCsv);
       const holRows = SheetAPI.parseCsv(holidaysCsv);
-      const recRows = SheetAPI.parseCsv(recordsCsv || '');
 
       this.state.allStudents = RollbookModel.parseAttendanceData(attRows);
-      this.state.holidaysMap = RollbookModel.parseHolidaysData(holRows);
-      this.state.attendanceOverrides = RollbookModel.parseAttendanceRecords(recRows);
+      const detectedGrades = Array.from(new Set((this.state.allStudents || []).map(st => RollbookModel.getStudentGrade(st))));
+      const activeGrade = detectedGrades.length === 1 ? detectedGrades[0] : '3';
+      this.state.holidaysMap = RollbookModel.parseHolidaysData(holRows, activeGrade);
+      this.syncWeeksWithHolidays();
+      this.state.attendanceOverrides = RollbookModel.parseSupabaseRecords(attendanceRecords || []);
+      if (Number(experienceLimitDays) > 0) {
+        this.state.experienceLimitDays = Number(experienceLimitDays);
+      }
+      if (Number(academicDays) > 0) {
+        this.state.academicDays = Math.round(Number(academicDays));
+      }
+      this.loadedAcademicYears.clear();
+      this.loadedDateRanges = [];
+      this._loadedBanQueries.clear();
+      this._queriedStatsKeys.clear();
+      this.recordLoadedDateRange(initStart, initEnd);
+
+      // 캐시로 즉시 화면을 띄운 경우 백그라운드에서 최신 시트(명단·시간표·휴일) 동기화
+      if (fromSheetCache) {
+        SheetAPI.fetchFreshSheetsAndUpdateCache().then(fresh => {
+          if (fresh.attendanceCsv !== this._lastAttendanceCsv || fresh.holidaysCsv !== this._lastHolidaysCsv) {
+            this._lastAttendanceCsv = fresh.attendanceCsv;
+            this._lastHolidaysCsv = fresh.holidaysCsv;
+            this.state.allStudents = RollbookModel.parseAttendanceData(SheetAPI.parseCsv(fresh.attendanceCsv));
+            const bgGrades = Array.from(new Set((this.state.allStudents || []).map(st => RollbookModel.getStudentGrade(st))));
+            const bgActiveGrade = bgGrades.length === 1 ? bgGrades[0] : '3';
+            this.state.holidaysMap = RollbookModel.parseHolidaysData(SheetAPI.parseCsv(fresh.holidaysCsv), bgActiveGrade);
+            this.syncWeeksWithHolidays();
+            this.updateStatusIndicator();
+            this.renderControls();
+            this.renderContent();
+          }
+        }).catch(err => {
+          console.warn('백그라운드 시트 갱신 경고:', err);
+        });
+      }
       if (registryCsv) {
         this.state.absenceRegistryRecords = AbsenceRegistryView.parseRegistryCsv(registryCsv);
         this.state.registryMap = RollbookModel.parseRegistryData(this.state.absenceRegistryRecords, this.state.allStudents);
@@ -120,29 +216,48 @@ class App {
     }
   }
 
+  syncWeeksWithHolidays() {
+    const holidaysMap = this.state.holidaysMap;
+    const calendarEvents = this.state.calendarEvents;
+    this.todayInfo = RollbookModel.getTodayInfo(null, holidaysMap, calendarEvents);
+
+    const autoWeeks = RollbookModel.getAcademicWeeksForYear(this.autoAcademicYear, holidaysMap, calendarEvents);
+    const todayWeekObj = autoWeeks.find(w => w.isCurrent) || autoWeeks[autoWeeks.length - 1] || autoWeeks[0];
+    if (todayWeekObj) {
+      this.autoSemester = todayWeekObj.semester;
+      this.autoWeekId = todayWeekObj.weekId;
+      this.autoWeek = todayWeekObj.weekNum;
+    }
+
+    const weeks = RollbookModel.getAcademicWeeksForYear(this.state.selectedAcademicYear, holidaysMap, calendarEvents);
+    this.state.weeks = weeks;
+    const matched = weeks.find(w => w.weekId === this.state.selectedWeekId)
+      || (this.state.selectedAcademicYear === this.autoAcademicYear ? weeks.find(w => w.isCurrent) : null)
+      || weeks.find(w => String(w.semester) === String(this.state.selectedSemester))
+      || weeks[0];
+
+    if (matched) {
+      this.state.selectedWeekId = matched.weekId;
+      this.state.selectedSemester = matched.semester;
+      this.state.currentWeekNum = matched.weekNum;
+    }
+  }
+
   updateStatusIndicator() {
     const todayEl = document.getElementById('todayBadge');
     if (todayEl) {
       const todayW = this.state.weeks.find(w => w.weekId === this.autoWeekId);
-      const todayWeekLabel = todayW ? `${todayW.month}월 ${todayW.monthWeekNum}주차` : `${this.autoWeek}주차`;
+      const todayWeekLabel = todayW ? `${todayW.semester}학기 ${todayW.weekNum}주차` : `${this.autoSemester}학기 ${this.autoWeek}주차`;
       todayEl.innerHTML = `<span>📅</span> 오늘: <strong>${this.todayInfo.display}</strong> <span class="badge-sub">(${todayWeekLabel} 자동 선택)</span>`;
-    }
-
-    const el = document.getElementById('syncStatus');
-    if (!el) return;
-
-    const count = this.state.allStudents ? this.state.allStudents.length : 0;
-    if (this.state.isLive) {
-      el.className = 'status-badge status-live';
-      el.innerHTML = `<span class="status-dot"></span>구글 시트 실시간 연결됨 (${count}명)`;
-    } else {
-      el.className = 'status-badge status-offline';
-      el.innerHTML = `<span class="status-dot"></span>구글 시트 연결 실패`;
     }
   }
 
   setupEventListeners() {
     const signal = this._globalAbort.signal;
+
+    // Header Action Buttons (CSV Batch Upload & Future Schedule)
+    document.getElementById('openCsvUploadModalBtn')?.addEventListener('click', () => this.openCsvUploadModal(), { signal });
+    document.getElementById('openFutureScheduleBtn')?.addEventListener('click', () => this.openDailyReasonModal({ mode: 'future' }), { signal });
 
     // View Switcher Buttons
     document.querySelectorAll('.nav-btn').forEach(btn => {
@@ -179,7 +294,7 @@ class App {
     if (refreshBtn) {
       refreshBtn.addEventListener('click', async () => {
         refreshBtn.classList.add('spinning');
-        await this.loadData();
+        await this.loadData(true);
         refreshBtn.classList.remove('spinning');
         this.renderContent();
       }, { signal });
@@ -278,6 +393,12 @@ class App {
     this.pushHashState();
     this.renderControls();
     this.renderContent();
+
+    if (view === 'today') {
+      this.ensureDateRangeLoaded(this.todayInfo.dateStr, this.todayInfo.dateStr);
+    } else if (view === 'homeroom' || view === 'moving') {
+      this.ensureCurrentWeekLoaded();
+    }
   }
 
   // ── URL Hash State ──────────────────────────────────────────────────────
@@ -319,7 +440,7 @@ class App {
     try {
       const params = new URLSearchParams(hash);
       const view = params.get('v');
-      if (view && ['moving', 'homeroom', 'lunch', 'finder', 'today'].includes(view)) {
+      if (view && ['moving', 'homeroom', 'lunch', 'finder', 'today', 'absence', 'stats', 'unexcused'].includes(view)) {
         this.state.view = view;
         document.querySelectorAll('.nav-btn').forEach(b => {
           b.classList.toggle('active', b.dataset.view === view);
@@ -329,7 +450,7 @@ class App {
       const ay = parseInt(params.get('ay'), 10);
       if ([2026, 2027, 2028].includes(ay)) {
         this.state.selectedAcademicYear = ay;
-        this.state.weeks = RollbookModel.getAcademicWeeksForYear(ay);
+        this.state.weeks = RollbookModel.getAcademicWeeksForYear(ay, this.state.holidaysMap, this.state.calendarEvents);
       }
 
       const wid = params.get('wid');
@@ -338,7 +459,6 @@ class App {
         if (matchedWeek) {
           this.state.selectedWeekId = matchedWeek.weekId;
           this.state.selectedSemester = matchedWeek.semester;
-          this.state.selectedCalMonth = matchedWeek.month;
           this.state.currentWeekNum = matchedWeek.weekNum;
         }
       } else {
@@ -348,7 +468,6 @@ class App {
           if (matchedWeek) {
             this.state.selectedWeekId = matchedWeek.weekId;
             this.state.selectedSemester = matchedWeek.semester;
-            this.state.selectedCalMonth = matchedWeek.month;
             this.state.currentWeekNum = matchedWeek.weekNum;
           }
         }
@@ -715,13 +834,27 @@ class App {
     const year = parseInt(yearStr, 10);
     const month = parseInt(monthStr, 10);
 
+    const mm = String(month).padStart(2, '0');
+    const lastDay = new Date(year, month, 0).getDate();
+    const mStart = `${year}-${mm}-01`;
+    const mEnd = `${year}-${mm}-${String(lastDay).padStart(2, '0')}`;
+    if (!this.isDateRangeLoaded(mStart, mEnd)) {
+      this.ensureDateRangeLoaded(mStart, mEnd).then(() => {
+        const modal = document.getElementById('neisReportModal');
+        if (modal && modal.style.display !== 'none') {
+          this.renderNeisReportTable();
+        }
+      });
+    }
+
     const report = RollbookModel.calculateNeisMonthlySummary(
       this.state.allStudents,
       banNum,
       year,
       month,
       this.state.attendanceOverrides,
-      this.state.showSpecialStudents
+      this.state.showSpecialStudents,
+      this.state.holidaysMap
     );
 
     this._lastNeisReport = report;
@@ -1095,7 +1228,8 @@ class App {
       student,
       dayOfWeek,
       date,
-      this.state.attendanceOverrides
+      this.state.attendanceOverrides,
+      this.state.holidaysMap
     );
 
     const report = autoReport || {
@@ -1608,7 +1742,7 @@ class App {
     cellEl.classList.toggle('cell-overridden', isOverridden);
 
     // Remove all old category classes
-    cellEl.classList.remove('status-jilbyeong', 'status-miinjeong', 'status-saenggyeol', 'status-cheheom', 'status-gyeongjosa', 'status-jeonyeom', 'status-gita', 'status-present');
+    cellEl.classList.remove('status-jilbyeong', 'status-miinjeong', 'status-saenggyeol', 'status-cheheom', 'status-gyeongjosa', 'status-jeonyeom', 'status-gonggyeol', 'status-gita', 'status-present');
 
     if (isOverridden) {
       const cat = RollbookModel.getCategoryFromRawStatus(statusText);
@@ -1618,6 +1752,7 @@ class App {
       else if (cat === 'cheheom') cellEl.classList.add('status-cheheom');
       else if (cat === 'gyeongjosa') cellEl.classList.add('status-gyeongjosa');
       else if (cat === 'jeonyeom') cellEl.classList.add('status-jeonyeom');
+      else if (cat === 'gonggyeol') cellEl.classList.add('status-gonggyeol');
       else if (cat === 'gita') cellEl.classList.add('status-gita');
       else if (cat === 'present') cellEl.classList.add('status-present');
     }
@@ -1660,29 +1795,22 @@ class App {
       const baseRemark = cell.dataset.baseRemark || '';
       const tr = cell.closest('tr');
 
-      // 1. Moving Rollbook view (single period column): keep it clean and period-specific
+      // 1. Moving Rollbook view (single period column): keep it 4-char core keyword or '원적참조'
       const periodCol = cell.closest('.period-column');
       if (periodCol) {
         const periodCell = tr ? tr.querySelector('.interactive-cell[data-period]') : null;
         const currentStatus = periodCell ? (periodCell.dataset.currentStatus || '') : '';
+        const dateStr = periodCell ? (periodCell.dataset.date || '') : '';
         const periodRemark = RollbookModel.getStatusRemarkText(currentStatus);
-        cell.textContent = (baseRemark && periodRemark) ? `${baseRemark}, ${periodRemark}` : (periodRemark || baseRemark);
+        const dailyReason = dateStr ? RollbookModel.getDailyReason(studentId, dateStr, this.state.attendanceOverrides, this.state.registryMap) : '';
+        const fullTooltip = [baseRemark, periodRemark, dailyReason].filter(Boolean).join(' · ');
+        cell.textContent = RollbookModel.formatMovingRemark(baseRemark, periodRemark, dailyReason);
+        if (fullTooltip) cell.title = fullTooltip;
         return;
       }
 
-      // 2. Multi-period / Homeroom view:
-      const dateCells = tr ? tr.querySelectorAll('.interactive-cell[data-date]') : [];
-      const dates = Array.from(new Set(Array.from(dateCells).map(c => c.dataset.date))).filter(Boolean);
-
-      const newRemark = RollbookModel.getEffectiveDisplayRemark(
-        baseRemark,
-        studentId,
-        dates,
-        this.state.attendanceOverrides,
-        this.state.showSpecialStudents,
-        student
-      );
-      cell.textContent = newRemark;
+      // 2. Multi-period / Homeroom view: keep only P-column baseRemark (daily reasons have dedicated columns)
+      cell.textContent = baseRemark;
     });
   }
 
@@ -1706,6 +1834,10 @@ class App {
 
       cells.forEach(c => {
         const curr = (c.dataset.currentStatus || '').trim();
+        if (RollbookModel.isPendingMissingAttendanceStatus(curr)) {
+          presentCount++;
+          return;
+        }
         const cat = RollbookModel.getCategoryFromRawStatus(curr);
         if (cat === 'present') {
           presentCount++;
@@ -1731,11 +1863,12 @@ class App {
       });
     }
 
-    // 2. Homeroom Rollbook View: Update tfoot daily stats of .homeroom-table
+    // 2. Homeroom Rollbook View: Update tfoot daily stats of .homeroom-table and pending-missing header badge
     const tableEl = cellEl.closest('.homeroom-table');
+    const sheetEl = cellEl.closest('.homeroom-sheet');
     const dateStr = cellEl.dataset.date;
     if (tableEl && dateStr) {
-      const banNum = parseInt(tableEl.dataset.ban, 10);
+      const banNum = parseInt(sheetEl?.dataset.ban || tableEl.dataset.ban, 10);
       const students = this.state.allStudents.filter(s => s.ban === banNum);
       const dayOfWeek = AcademicConfig.getDayOfWeek(dateStr);
       const stats = HomeroomRollbookView._calcDailyStats(
@@ -1743,7 +1876,9 @@ class App {
         dayOfWeek,
         dateStr,
         this.state.attendanceOverrides,
-        this.state.showSpecialStudents
+        this.state.showSpecialStudents,
+        this.state.registryMap,
+        this.state.holidaysMap
       );
 
       const presCell = tableEl.querySelector(`.stat-presence-cell[data-date="${dateStr}"]`);
@@ -1758,6 +1893,25 @@ class App {
         absCell.textContent = text;
         absCell.classList.toggle('has-absence', hasAny);
       }
+
+      const weekObj = (this.state.weeks || []).find(w => w.id === this.state.selectedWeekId);
+      const weekDays = weekObj?.days || [{ dateStr, dayOfWeek, displayDate: dateStr.slice(5) }];
+      const newBadgeHtml = HomeroomRollbookView._buildPendingMissingWarningHtml(
+        students,
+        weekDays,
+        this.state.holidaysMap,
+        this.state.attendanceOverrides,
+        this.state.registryMap,
+        this.state.showSpecialStudents
+      );
+      document.querySelectorAll(`.homeroom-sheet[data-ban="${banNum}"] .sheet-title-group`).forEach(groupEl => {
+        const existingBadge = groupEl.querySelector('.homeroom-pending-warning');
+        if (existingBadge) existingBadge.remove();
+        if (newBadgeHtml) {
+          const titleEl = groupEl.querySelector('.sheet-title');
+          if (titleEl) titleEl.insertAdjacentHTML('afterend', newBadgeHtml);
+        }
+      });
     }
   }
 
@@ -1887,6 +2041,179 @@ class App {
     this.scheduleSaveToGas(recordsToRevert);
   }
 
+  recordLoadedDateRange(startDate, endDate) {
+    if (!startDate || !endDate) return;
+    const intervals = [...(this.loadedDateRanges || []), [startDate, endDate]]
+      .sort((a, b) => a[0].localeCompare(b[0]));
+    const merged = [];
+    for (const [s, e] of intervals) {
+      if (merged.length === 0) {
+        merged.push([s, e]);
+      } else {
+        const last = merged[merged.length - 1];
+        const prevEndNext = new Date(`${last[1]}T00:00:00`);
+        prevEndNext.setDate(prevEndNext.getDate() + 1);
+        const yyyy = prevEndNext.getFullYear();
+        const mm = String(prevEndNext.getMonth() + 1).padStart(2, '0');
+        const dd = String(prevEndNext.getDate()).padStart(2, '0');
+        const adjacentNext = `${yyyy}-${mm}-${dd}`;
+        if (s <= last[1] || s <= adjacentNext) {
+          if (e > last[1]) last[1] = e;
+        } else {
+          merged.push([s, e]);
+        }
+      }
+    }
+    this.loadedDateRanges = merged;
+  }
+
+  isDateRangeLoaded(startDate, endDate) {
+    if (!startDate || !endDate) return true;
+    return (this.loadedDateRanges || []).some(([s, e]) => s <= startDate && e >= endDate);
+  }
+
+  isCurrentStatsQueried() {
+    const view = this.state.view;
+    if (view !== 'stats' && view !== 'unexcused') return false;
+    const startDate = this.state.statsStartDate;
+    const endDate = this.state.statsEndDate;
+    const ban = String(this.state.statsBan || 'all');
+    if (!startDate || !endDate) return false;
+    return this._queriedStatsKeys.has(`${view}|${startDate}|${endDate}|${ban}`)
+      || this._queriedStatsKeys.has(`${view}|${startDate}|${endDate}|all`);
+  }
+
+  async runStatsQuery() {
+    const view = this.state.view;
+    if (view !== 'stats' && view !== 'unexcused') return;
+    await this.ensureStatsDataLoaded({ markQueried: true });
+  }
+
+  async ensureStatsDataLoaded(options = {}) {
+    const view = this.state.view;
+    const startDate = this.state.statsStartDate;
+    const endDate = this.state.statsEndDate;
+    const ban = String(this.state.statsBan || 'all');
+    if (!startDate || !endDate) return;
+
+    // 잔여일수는 조회 기간이 1년 미만이어도 항상 해당 학년도 전체(03-01~익년 02-28/29) 기준으로 계산하므로 연간 범위를 로드
+    const { yearStart, yearEnd } = RollbookModel.getAcademicYearBounds(startDate);
+    const fetchStart = startDate < yearStart ? startDate : yearStart;
+    const fetchEnd = endDate > yearEnd ? endDate : yearEnd;
+
+    const hasWeeklyExp = view === 'stats' && (this.state.allStudents || []).some(st =>
+      st.weeklyAtt && Object.values(st.weeklyAtt).some(w => w && w.type && w.type.includes('체험'))
+    );
+    const statusMode = (view === 'stats' && !hasWeeklyExp) ? 'experience' : 'all';
+
+    const queryKey = `${view}|${startDate}|${endDate}|${ban}`;
+    const fullCacheKey = `${fetchStart}|${fetchEnd}|all|all`;
+    const banAllCacheKey = `${fetchStart}|${fetchEnd}|${ban}|all`;
+    const allModeCacheKey = `${fetchStart}|${fetchEnd}|all|${statusMode}`;
+    const modeCacheKey = `${fetchStart}|${fetchEnd}|${ban}|${statusMode}`;
+
+    const alreadyLoaded = this.isDateRangeLoaded(fetchStart, fetchEnd)
+      || this._loadedBanQueries.has(fullCacheKey)
+      || this._loadedBanQueries.has(banAllCacheKey)
+      || this._loadedBanQueries.has(allModeCacheKey)
+      || this._loadedBanQueries.has(modeCacheKey);
+
+    if (options.markQueried) {
+      this._queriedStatsKeys.add(queryKey);
+    }
+
+    if (alreadyLoaded) {
+      if (options.markQueried && (view === 'stats' || view === 'unexcused')) {
+        this.renderContent();
+      }
+      return;
+    }
+
+    this._statsLoading = true;
+    this._statsLoadError = '';
+    if (view === 'stats' || view === 'unexcused') {
+      this.renderContent();
+    }
+
+    const banStudentIds = (ban !== 'all')
+      ? (this.state.allStudents || [])
+          .filter(st => Number(st.ban) === Number(ban))
+          .map(st => String(st.studentId || '').trim())
+          .filter(Boolean)
+      : [];
+
+    try {
+      this.updateSaveIndicator('출결기록 불러오는 중... ☁️', true);
+      const rows = await SheetAPI.fetchAttendanceRecordsByRange(fetchStart, fetchEnd, {
+        ban,
+        studentIds: banStudentIds,
+        statusMode
+      });
+      RollbookModel.parseSupabaseRecords(rows, this.state.attendanceOverrides);
+      this._loadedBanQueries.add(modeCacheKey);
+      if (ban !== 'all') {
+        this._loadedBanQueries.add(banAllCacheKey);
+      }
+      if (ban === 'all' && statusMode === 'all') {
+        this.recordLoadedDateRange(fetchStart, fetchEnd);
+      }
+      this._queriedStatsKeys.add(queryKey);
+      this.updateSaveIndicator('불러오기 완료 ✅', false);
+      setTimeout(() => {
+        const badge = document.getElementById('saveStatus');
+        if (badge) badge.style.display = 'none';
+      }, 1500);
+    } catch (err) {
+      this._statsLoadError = (err && err.message) ? err.message : '출결 기록 조회 실패';
+    } finally {
+      this._statsLoading = false;
+      if (this.state.view === 'stats' || this.state.view === 'unexcused') {
+        this.renderContent();
+      }
+    }
+  }
+
+  async ensureDateRangeLoaded(startDate, endDate, options = {}) {
+    if (!startDate || !endDate) return;
+    if (this.isDateRangeLoaded(startDate, endDate)) return;
+    try {
+      this.updateSaveIndicator('출결기록 불러오는 중... ☁️', true);
+      const rows = await SheetAPI.fetchAttendanceRecordsByRange(startDate, endDate);
+      RollbookModel.parseSupabaseRecords(rows, this.state.attendanceOverrides);
+      this.recordLoadedDateRange(startDate, endDate);
+      this.updateSaveIndicator('불러오기 완료 ✅', false);
+      setTimeout(() => {
+        const badge = document.getElementById('saveStatus');
+        if (badge) badge.style.display = 'none';
+      }, 1500);
+      if (!options.suppressRender) {
+        this.renderContent();
+      }
+    } catch (err) {
+      console.error('Failed to load date range records:', err);
+      this.updateSaveIndicator('조회 실패 ⚠️ (권한/네트워크 확인)', false);
+      if (options.throwOnError) throw err;
+    }
+  }
+
+  ensureCurrentWeekLoaded() {
+    const weekObj = (this.state.weeks || []).find(w => w.weekId === this.state.selectedWeekId) || (this.state.weeks || [])[0];
+    if (weekObj && weekObj.days && weekObj.days.length > 0) {
+      const s = weekObj.days[0].dateStr;
+      const e = weekObj.days[weekObj.days.length - 1].dateStr;
+      return this.ensureDateRangeLoaded(s, e);
+    }
+    return Promise.resolve();
+  }
+
+  async ensureAcademicYearRecordsLoaded(academicYear) {
+    const y = Number(academicYear);
+    if (!y || this.loadedAcademicYears.has(y)) return;
+    const isLeap = ((y + 1) % 4 === 0 && ((y + 1) % 100 !== 0 || (y + 1) % 400 === 0));
+    await this.ensureDateRangeLoaded(`${y}-03-01`, `${y + 1}-02-${isLeap ? '29' : '28'}`);
+    this.loadedAcademicYears.add(y);
+  }
+
   scheduleSaveToGas(recordOrRecords) {
     const list = Array.isArray(recordOrRecords) ? recordOrRecords : [recordOrRecords];
     this._saveQueue.push(...list);
@@ -1895,22 +2222,30 @@ class App {
 
     if (this._saveTimer) clearTimeout(this._saveTimer);
     this._saveTimer = setTimeout(async () => {
-      const recordsToSend = [...this._saveQueue];
+      const rawQueue = [...this._saveQueue];
       this._saveQueue = [];
+
+      // 동일 key 중복 변경 시 최신 항목만 전송
+      const dedupMap = new Map();
+      rawQueue.forEach(rec => {
+        if (!rec) return;
+        const k = String(rec.key || `${rec.date}_${rec.period}_${rec.studentId}`).trim();
+        if (k) dedupMap.set(k, { ...rec, key: k });
+      });
+      const recordsToSend = Array.from(dedupMap.values());
+      if (recordsToSend.length === 0) return;
+
       try {
-        const res = await SheetAPI.saveAttendanceRecords(recordsToSend);
+        await SheetAPI.saveAttendanceRecords(recordsToSend);
         this.updateSaveIndicator('저장 완료 ✅', false);
         setTimeout(() => {
           const badge = document.getElementById('saveStatus');
           if (badge) badge.style.display = 'none';
         }, 3000);
       } catch (err) {
-        console.error('Save to GAS failed:', err);
-        this.updateSaveIndicator('저장 완료 (세션) ✅', false);
-        setTimeout(() => {
-          const badge = document.getElementById('saveStatus');
-          if (badge) badge.style.display = 'none';
-        }, 3000);
+        console.error('Save to Supabase failed:', err);
+        this._saveQueue.unshift(...recordsToSend);
+        this.updateSaveIndicator('저장 실패 ⚠️ (다시 시도 필요)', false);
       }
     }, 600);
   }
@@ -1926,7 +2261,7 @@ class App {
   }
 
   renderWeekSelectorGroupHtml() {
-    const { weeks, selectedAcademicYear, selectedSemester, selectedCalMonth, selectedWeekId } = this.state;
+    const { weeks, selectedAcademicYear, selectedSemester, selectedWeekId } = this.state;
 
     const academicYearOptions = [2026, 2027, 2028].map(y =>
       `<option value="${y}" ${y === selectedAcademicYear ? 'selected' : ''}>${y}학년도</option>`
@@ -1937,37 +2272,17 @@ class App {
     ).join('');
 
     const semesterWeeks = weeks.filter(w => String(w.semester) === String(selectedSemester));
-    const monthsInSemester = [];
-    semesterWeeks.forEach(w => {
-      if (!monthsInSemester.some(m => m.month === w.month)) {
-        monthsInSemester.push({ month: w.month, calYear: w.calYear });
-      }
-    });
-
-    const activeMonth = monthsInSemester.some(m => m.month === selectedCalMonth)
-      ? selectedCalMonth
-      : (monthsInSemester[0]?.month || selectedCalMonth);
-
-    const monthOptions = monthsInSemester.map(m =>
-      `<option value="${m.month}" ${m.month === activeMonth ? 'selected' : ''}>${m.month}월</option>`
-    ).join('');
-
-    const monthWeeks = semesterWeeks.filter(w => w.month === activeMonth);
-    const weekOptions = monthWeeks.map(w =>
+    const weekOptions = semesterWeeks.map(w =>
       `<option value="${w.weekId}" ${w.weekId === selectedWeekId ? 'selected' : ''}>${escapeHtml(w.label)}</option>`
     ).join('');
 
-    const todayLabel = (this.autoWeek && typeof this.autoWeek === 'object')
-      ? `${this.autoWeek.month}월 ${this.autoWeek.monthWeekNum}주`
-      : `${this.autoWeek}주차`;
+    const todayLabel = `${this.autoSemester}학기 ${this.autoWeek}주차`;
 
     return `
       <div class="control-group">
-        <label class="control-label">기간 선택:</label>
-        <div class="week-select-container" style="flex-wrap: wrap; gap: 6px;">
-          <select id="academicYearSelect" class="styled-select" title="학년도 선택 (3월~다음해 2월)">${academicYearOptions}</select>
+        <div class="week-select-container" style="flex-wrap: nowrap; gap: 6px;">
+          <select id="academicYearSelect" class="styled-select" title="학년도 선택 (1·2학기 학사일정 기준)">${academicYearOptions}</select>
           <select id="semesterSelect" class="styled-select" title="학기 선택">${semesterOptions}</select>
-          <select id="calMonthSelect" class="styled-select" title="월 선택">${monthOptions}</select>
           <select id="weekSelect" class="styled-select" title="주차 선택">${weekOptions}</select>
           <button type="button" id="resetTodayWeekBtn" class="pill-btn ${selectedWeekId === this.autoWeekId ? 'pill-today-active' : 'pill-today-jump'}" title="오늘에 해당하는 주차(${todayLabel})로 바로 이동">
             🎯 오늘 (${todayLabel})
@@ -2033,30 +2348,19 @@ class App {
       `;
 
       html = `
-        ${weekSelectorHtml}
-
         <div class="control-group">
-          <label class="control-label">요일:</label>
-          <div class="pill-group" id="dayPillGroup">${dayPills}</div>
-        </div>
-
-        <div class="control-group">
-          <label class="control-label" for="roomSelect">학급 선택:</label>
-          <select id="roomSelect" class="styled-select">
+          <select id="roomSelect" class="styled-select" title="학급/교실 선택">
             ${roomOptions}
           </select>
         </div>
 
-        ${specialToggleHtml}
+        ${weekSelectorHtml}
 
-        <div class="control-group" style="display: flex; gap: 6px; align-items: center;">
-          <button type="button" id="openCsvUploadModalBtn" class="pill-btn" style="background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; font-weight: 700;" title="반별 월별 출결 현황 CSV 일괄 업로드">
-            📂 출결 CSV 업로드
-          </button>
-          <button type="button" id="openFutureScheduleBtn" class="pill-btn" style="background: #f0fdf4; color: #15803d; border-color: #bbf7d0; font-weight: 700;" title="미래 일정/결석 사전 등록 및 원클릭 전 교시 표시">
-            📅 일정·결석 사전등록
-          </button>
+        <div class="control-group">
+          <div class="pill-group" id="dayPillGroup">${dayPills}</div>
         </div>
+
+        ${specialToggleHtml}
       `;
     } else if (view === 'homeroom') {
       const weekSelectorHtml = this.renderWeekSelectorGroupHtml();
@@ -2092,25 +2396,15 @@ class App {
       `;
 
       html = `
-        ${weekSelectorHtml}
-
         <div class="control-group">
-          <label class="control-label" for="banSelect">학급 선택:</label>
-          <select id="banSelect" class="styled-select">
+          <select id="banSelect" class="styled-select" title="학급 선택">
             ${banOptions}
           </select>
         </div>
 
-        ${specialToggleHtml}
+        ${weekSelectorHtml}
 
-        <div class="control-group" style="display: flex; gap: 6px; align-items: center;">
-          <button type="button" id="openCsvUploadModalBtn" class="pill-btn" style="background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; font-weight: 700;" title="반별 월별 출결 현황 CSV 일괄 업로드">
-            📂 출결 CSV 업로드
-          </button>
-          <button type="button" id="openFutureScheduleBtn" class="pill-btn" style="background: #f0fdf4; color: #15803d; border-color: #bbf7d0; font-weight: 700;" title="미래 일정/결석 사전 등록 및 원클릭 전 교시 표시">
-            📅 일정·결석 사전등록
-          </button>
-        </div>
+        ${specialToggleHtml}
       `;
     } else if (view === 'lunch') {
       const monthOptions = LunchCalendarView.getAvailableMonths().map(m =>
@@ -2153,14 +2447,37 @@ class App {
           <span>※ 오늘 날짜(${this.todayInfo.display}) 기준 3학년 전체 교무실 출결 브리핑 및 학급별 현황판입니다.</span>
         </div>
         ${specialToggleHtml}
+      `;
+    } else if (view === 'stats' || view === 'unexcused') {
+      const { statsAcademicYear, statsGrade, statsBan, statsStartDate, statsEndDate, allStudents } = this.state;
+      const detectedGrades = Array.from(new Set((allStudents || []).map(st => RollbookModel.getStudentGrade(st)))).sort();
+      const gradeList = detectedGrades.length > 0 ? detectedGrades : ['3'];
 
-        <div class="control-group" style="display: flex; gap: 6px; align-items: center;">
-          <button type="button" id="openCsvUploadModalBtn" class="pill-btn" style="background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; font-weight: 700;" title="반별 월별 출결 현황 CSV 일괄 업로드">
-            📂 출결 CSV 업로드
-          </button>
-          <button type="button" id="openFutureScheduleBtn" class="pill-btn" style="background: #f0fdf4; color: #15803d; border-color: #bbf7d0; font-weight: 700;" title="미래 일정/결석 사전 등록 및 원클릭 전 교시 표시">
-            📅 일정·결석 사전등록
-          </button>
+      const ayOptions = [2026, 2027, 2028].map(y =>
+        `<option value="${y}" ${y === statsAcademicYear ? 'selected' : ''}>${y}학년도</option>`
+      ).join('');
+      const gradeOptions = `<option value="all" ${statsGrade === 'all' ? 'selected' : ''}>전체 학년</option>` +
+        gradeList.map(g => `<option value="${g}" ${String(statsGrade) === String(g) ? 'selected' : ''}>${g}학년</option>`).join('');
+      const banOptions = `<option value="all" ${statsBan === 'all' ? 'selected' : ''}>전체 학급</option>` +
+        this.allBans.map(b => `<option value="${b}" ${String(statsBan) === String(b) ? 'selected' : ''}>${b}반</option>`).join('');
+
+      html = `
+        <div class="control-group">
+          <label class="control-label">대상 선택:</label>
+          <div class="week-select-container" style="flex-wrap: wrap; gap: 6px;">
+            <select id="statsAcademicYearSelect" class="styled-select" title="학년도 선택">${ayOptions}</select>
+            <select id="statsGradeSelect" class="styled-select" title="학년 선택">${gradeOptions}</select>
+            <select id="statsBanSelect" class="styled-select" title="학급 선택">${banOptions}</select>
+            <button type="button" id="statsSearchBtn" class="btn btn-primary" style="padding: 6px 14px; font-size: 12.5px; font-weight: 700;">🔍 조회</button>
+          </div>
+        </div>
+        <div class="control-group">
+          <label class="control-label">조회 기간:</label>
+          <div class="week-select-container" style="flex-wrap: wrap; gap: 6px;">
+            <input type="date" id="statsStartDateInput" class="styled-input" value="${escapeHtml(statsStartDate)}" style="width: auto; font-size: 12px; padding: 4px 8px;" />
+            <span style="color:#64748b; font-weight:700;">~</span>
+            <input type="date" id="statsEndDateInput" class="styled-input" value="${escapeHtml(statsEndDate)}" style="width: auto; font-size: 12px; padding: 4px 8px;" />
+          </div>
         </div>
       `;
     }
@@ -2178,19 +2495,18 @@ class App {
       academicYearSelect.addEventListener('change', (e) => {
         const ay = parseInt(e.target.value, 10);
         this.state.selectedAcademicYear = ay;
-        this.state.weeks = RollbookModel.getAcademicWeeksForYear(ay);
-        const firstWeek = this.state.weeks.find(w => w.semester === this.state.selectedSemester && w.month === this.state.selectedCalMonth)
-          || this.state.weeks.find(w => w.semester === this.state.selectedSemester)
+        this.state.weeks = RollbookModel.getAcademicWeeksForYear(ay, this.state.holidaysMap, this.state.calendarEvents);
+        const firstWeek = this.state.weeks.find(w => String(w.semester) === String(this.state.selectedSemester))
           || this.state.weeks[0];
         if (firstWeek) {
           this.state.selectedSemester = firstWeek.semester;
-          this.state.selectedCalMonth = firstWeek.month;
           this.state.selectedWeekId = firstWeek.weekId;
           this.state.currentWeekNum = firstWeek.weekNum;
         }
         this.pushHashState();
         this.renderControls();
         this.renderContent();
+        this.ensureCurrentWeekLoaded();
       }, { signal });
     }
 
@@ -2202,32 +2518,13 @@ class App {
         this.state.selectedSemester = sem;
         const firstWeek = this.state.weeks.find(w => String(w.semester) === sem) || this.state.weeks[0];
         if (firstWeek) {
-          this.state.selectedCalMonth = firstWeek.month;
           this.state.selectedWeekId = firstWeek.weekId;
           this.state.currentWeekNum = firstWeek.weekNum;
         }
         this.pushHashState();
         this.renderControls();
         this.renderContent();
-      }, { signal });
-    }
-
-    // Calendar Month select
-    const calMonthSelect = document.getElementById('calMonthSelect');
-    if (calMonthSelect) {
-      calMonthSelect.addEventListener('change', (e) => {
-        const m = parseInt(e.target.value, 10);
-        this.state.selectedCalMonth = m;
-        const firstWeek = this.state.weeks.find(w => w.semester === this.state.selectedSemester && w.month === m)
-          || this.state.weeks.find(w => w.semester === this.state.selectedSemester)
-          || this.state.weeks[0];
-        if (firstWeek) {
-          this.state.selectedWeekId = firstWeek.weekId;
-          this.state.currentWeekNum = firstWeek.weekNum;
-        }
-        this.pushHashState();
-        this.renderControls();
-        this.renderContent();
+        this.ensureCurrentWeekLoaded();
       }, { signal });
     }
 
@@ -2240,12 +2537,12 @@ class App {
         if (matched) {
           this.state.selectedWeekId = matched.weekId;
           this.state.selectedSemester = matched.semester;
-          this.state.selectedCalMonth = matched.month;
           this.state.currentWeekNum = matched.weekNum;
         }
         this.pushHashState();
         this.renderControls();
         this.renderContent();
+        this.ensureCurrentWeekLoaded();
       }, { signal });
     }
 
@@ -2254,14 +2551,14 @@ class App {
     if (resetTodayBtn) {
       resetTodayBtn.addEventListener('click', () => {
         this.state.selectedAcademicYear = this.autoAcademicYear;
-        this.state.weeks = RollbookModel.getAcademicWeeksForYear(this.autoAcademicYear);
+        this.state.weeks = RollbookModel.getAcademicWeeksForYear(this.autoAcademicYear, this.state.holidaysMap, this.state.calendarEvents);
         this.state.selectedSemester = this.autoSemester;
-        this.state.selectedCalMonth = this.autoCalMonth;
         this.state.selectedWeekId = this.autoWeekId;
-        this.state.currentWeekNum = this.autoWeek ? this.autoWeek.weekNum : 1;
+        this.state.currentWeekNum = typeof this.autoWeek === 'object' ? (this.autoWeek?.weekNum || 1) : (this.autoWeek || 1);
         this.pushHashState();
         this.renderControls();
         this.renderContent();
+        this.ensureCurrentWeekLoaded();
       }, { signal });
     }
 
@@ -2303,16 +2600,6 @@ class App {
       }, { signal });
     }
 
-    const csvBtn = document.getElementById('openCsvUploadModalBtn');
-    if (csvBtn) {
-      csvBtn.addEventListener('click', () => this.openCsvUploadModal(), { signal });
-    }
-
-    const futureBtn = document.getElementById('openFutureScheduleBtn');
-    if (futureBtn) {
-      futureBtn.addEventListener('click', () => this.openDailyReasonModal({ mode: 'future' }), { signal });
-    }
-
     // Special student toggle
     const specialToggle = document.getElementById('specialStudentToggle');
     if (specialToggle) {
@@ -2335,6 +2622,51 @@ class App {
         this.renderContent();
       }, { signal });
     }
+
+    // Attendance Stats controls
+    document.getElementById('statsAcademicYearSelect')?.addEventListener('change', (e) => {
+      const ay = parseInt(e.target.value, 10) || this.autoAcademicYear;
+      this.state.statsAcademicYear = ay;
+      this.state.statsStartDate = `${ay}-03-01`;
+      const isLeap = ((ay + 1) % 4 === 0 && ((ay + 1) % 100 !== 0 || (ay + 1) % 400 === 0));
+      this.state.statsEndDate = `${ay + 1}-02-${isLeap ? '29' : '28'}`;
+      this.renderControls();
+      this.renderContent();
+    }, { signal });
+
+    document.getElementById('statsGradeSelect')?.addEventListener('change', (e) => {
+      this.state.statsGrade = e.target.value;
+      this.renderContent();
+    }, { signal });
+
+    document.getElementById('statsBanSelect')?.addEventListener('change', (e) => {
+      this.state.statsBan = e.target.value;
+      this.renderContent();
+    }, { signal });
+
+    document.getElementById('statsStartDateInput')?.addEventListener('change', (e) => {
+      if (!e.target.value) return;
+      this.state.statsStartDate = e.target.value;
+      if (this.state.statsStartDate > this.state.statsEndDate) {
+        this.state.statsEndDate = this.state.statsStartDate;
+      }
+      this.renderControls();
+      this.renderContent();
+    }, { signal });
+
+    document.getElementById('statsEndDateInput')?.addEventListener('change', (e) => {
+      if (!e.target.value) return;
+      this.state.statsEndDate = e.target.value;
+      if (this.state.statsEndDate < this.state.statsStartDate) {
+        this.state.statsStartDate = this.state.statsEndDate;
+      }
+      this.renderControls();
+      this.renderContent();
+    }, { signal });
+
+    document.getElementById('statsSearchBtn')?.addEventListener('click', () => {
+      this.runStatsQuery();
+    }, { signal });
   }
 
   renderContent() {
@@ -2372,6 +2704,54 @@ class App {
       });
     } else if (view === 'absence') {
       html = AbsenceRegistryView.render(this.state.absenceRegistryRecords || [], this.state.absenceFilters || {});
+    } else if (view === 'stats') {
+      const hasQueried = this.isCurrentStatsQueried();
+      this._latestStatsResult = RollbookModel.calculateExperienceLearningStats(
+        allStudents,
+        holidaysMap,
+        this.state.attendanceOverrides,
+        null,
+        {
+          grade: this.state.statsGrade,
+          ban: this.state.statsBan,
+          startDate: this.state.statsStartDate,
+          endDate: this.state.statsEndDate,
+          limitDays: this.state.experienceLimitDays,
+          todayStr: this.todayInfo.dateStr,
+          includeWithdrawn: this.state.statsIncludeWithdrawn
+        }
+      );
+      html = AttendanceStatsView.render(this._latestStatsResult, {
+        subTab: this.state.statsSubTab,
+        statusFilter: this.state.statsStatusFilter,
+        expandedStudentIds: this.state.expandedStatsStudentIds,
+        isLoading: !!this._statsLoading,
+        loadError: this._statsLoadError || '',
+        hasQueried
+      });
+    } else if (view === 'unexcused') {
+      const hasQueried = this.isCurrentStatsQueried();
+      this._latestUnexcusedResult = RollbookModel.calculateUnexcusedAbsenceStats(
+        allStudents,
+        holidaysMap,
+        this.state.attendanceOverrides,
+        {
+          grade: this.state.statsGrade,
+          ban: this.state.statsBan,
+          startDate: this.state.statsStartDate,
+          endDate: this.state.statsEndDate,
+          academicDays: this.state.academicDays,
+          todayStr: this.todayInfo.dateStr,
+          includeWithdrawn: this.state.statsIncludeWithdrawn
+        }
+      );
+      html = AttendanceStatsView.renderUnexcused(this._latestUnexcusedResult, {
+        statusFilter: this.state.unexcusedStatusFilter,
+        expandedStudentIds: this.state.expandedUnexcusedStudentIds,
+        isLoading: !!this._statsLoading,
+        loadError: this._statsLoadError || '',
+        hasQueried
+      });
     }
 
     container.innerHTML = html;
@@ -2390,7 +2770,70 @@ class App {
       }
     } else if (view === 'absence') {
       this.setupAbsenceRegistryEvents();
+    } else if (view === 'stats' || view === 'unexcused') {
+      this.setupAttendanceStatsEvents();
     }
+  }
+
+  setupAttendanceStatsEvents() {
+    const container = document.getElementById('appOutput') || document.getElementById('contentContainer');
+    if (!container) return;
+    const isUnexcused = this.state.view === 'unexcused';
+    const filterKey = isUnexcused ? 'unexcusedStatusFilter' : 'statsStatusFilter';
+    const expandedSet = isUnexcused ? this.state.expandedUnexcusedStudentIds : this.state.expandedStatsStudentIds;
+    const activeResult = isUnexcused ? this._latestUnexcusedResult : this._latestStatsResult;
+
+    container.querySelectorAll('[data-stats-filter]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const nextFilter = btn.dataset.statsFilter || 'all';
+        this.state[filterKey] = (nextFilter === 'over' && this.state[filterKey] === 'over' && btn.classList.contains('stats-over-filter-btn'))
+          ? 'all'
+          : nextFilter;
+        this.renderContent();
+      });
+    });
+
+    container.querySelectorAll('tr[data-action="toggle-stats-detail"]').forEach(row => {
+      row.addEventListener('click', () => {
+        const stId = row.dataset.studentId;
+        if (!stId) return;
+        const statsRow = (activeResult?.rows || []).find(r => r.studentId === stId);
+        if (!statsRow || statsRow.details.length === 0) return;
+        if (expandedSet.has(stId)) {
+          expandedSet.delete(stId);
+        } else {
+          expandedSet.add(stId);
+        }
+        this.renderContent();
+      });
+    });
+
+    document.getElementById('statsIncludeWithdrawnChk')?.addEventListener('change', (e) => {
+      this.state.statsIncludeWithdrawn = !!e.target.checked;
+      this.renderContent();
+    });
+
+    document.getElementById('retryStatsLoadBtn')?.addEventListener('click', () => {
+      this.runStatsQuery();
+    });
+
+    document.getElementById('exportStatsCsvBtn')?.addEventListener('click', () => {
+      if (!activeResult) return;
+      const csv = isUnexcused
+        ? AttendanceStatsView.toUnexcusedCsv(activeResult)
+        : AttendanceStatsView.toCsv(activeResult);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = isUnexcused
+        ? `미인정결석_조회_${this.state.statsStartDate}_${this.state.statsEndDate}.csv`
+        : `교외체험학습_통계_${this.state.statsStartDate}_${this.state.statsEndDate}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    });
   }
 
   showLoading(show) {
@@ -2800,6 +3243,8 @@ class App {
               const map = {
                 '생리통': '인(생리)',
                 '학교장허가 교외체험학습': '인(체험)',
+                '대입 면접/실기': '인(공결)',
+                '직업 위탁 교육': '인(공결)',
                 '법정전염병': '인(전염병)',
                 '경조사': '인(경조사)',
                 '감기/몸살': '병',
@@ -2819,21 +3264,55 @@ class App {
     // 2) 반별 다중 월 출결 CSV 업로드 모달
     const csvModal = document.getElementById('homeroomCsvUploadModal');
     if (csvModal) {
-      const closeCsv = () => { csvModal.style.display = 'none'; };
+      const closeCsv = () => {
+        if (this._isCsvSaving) return;
+        csvModal.style.display = 'none';
+      };
       document.getElementById('closeCsvModalBtn')?.addEventListener('click', closeCsv);
       document.getElementById('cancelCsvModalBtn')?.addEventListener('click', closeCsv);
       csvModal.addEventListener('click', (e) => { if (e.target === csvModal) closeCsv(); });
 
-      document.getElementById('csvUploadFileInput')?.addEventListener('change', (e) => {
+      const dropZone = document.getElementById('csvUploadDropZone');
+      const fileInput = document.getElementById('csvUploadFileInput');
+
+      if (dropZone && fileInput) {
+        dropZone.addEventListener('click', () => fileInput.click());
+        ['dragenter', 'dragover'].forEach(evtName => {
+          dropZone.addEventListener(evtName, (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dropZone.style.borderColor = '#0d9488';
+            dropZone.style.background = '#f0fdfa';
+          });
+        });
+        ['dragleave', 'drop'].forEach(evtName => {
+          dropZone.addEventListener(evtName, (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dropZone.style.borderColor = '#94a3b8';
+            dropZone.style.background = '#ffffff';
+          });
+        });
+        dropZone.addEventListener('drop', (e) => {
+          const files = Array.from(e.dataTransfer?.files || []).filter(f => /\.(xlsx|xls|csv)$/i.test(f.name));
+          if (files.length === 0) {
+            alert('엑셀(.xlsx, .xls) 또는 CSV(.csv) 파일만 업로드할 수 있습니다.');
+            return;
+          }
+          this.handleCsvFilesSelected(files);
+        });
+      }
+
+      fileInput?.addEventListener('change', (e) => {
         this.handleCsvFilesSelected(e.target.files);
       });
       document.getElementById('csvTargetBanSelect')?.addEventListener('change', () => {
-        const input = document.getElementById('csvUploadFileInput');
-        if (input && input.files && input.files.length > 0) {
-          this.handleCsvFilesSelected(input.files);
+        if (this._selectedCsvFiles && this._selectedCsvFiles.length > 0) {
+          this.handleCsvFilesSelected(this._selectedCsvFiles);
         }
       });
       document.getElementById('csvMonthFilterSelect')?.addEventListener('change', () => this.renderCsvPreview());
+      document.getElementById('csvSyncDeleteCheckbox')?.addEventListener('change', () => this.renderCsvPreview());
       document.getElementById('applyCsvUploadBtn')?.addEventListener('click', () => this.applyCsvUpload());
     }
   }
@@ -2984,42 +3463,318 @@ class App {
     }
     const fileInput = document.getElementById('csvUploadFileInput');
     if (fileInput) fileInput.value = '';
+    this._selectedCsvFiles = [];
     this._parsedCsvEntries = [];
+    this._csvParseIssues = [];
+    this._isCsvSaving = false;
+    const fileNamesEl = document.getElementById('csvDropFileNames');
+    if (fileNamesEl) fileNamesEl.textContent = '여러 달의 .xlsx (또는 .xls/.csv) 파일을 한 번에 드롭하거나 클릭해 선택할 수 있습니다.';
     const monthSel = document.getElementById('csvMonthFilterSelect');
     if (monthSel) monthSel.innerHTML = '<option value="ALL">전체 월 일괄 반영</option>';
+    const syncDelChk = document.getElementById('csvSyncDeleteCheckbox');
+    if (syncDelChk) syncDelChk.checked = true;
+    const summary = document.getElementById('csvPreviewSummary');
+    if (summary) summary.textContent = 'xlsx 파일을 선택하면 출석인정 5종(생리·체험·공결·전염병·경조사) 자동 분류 결과를 미리 볼 수 있습니다.';
     const body = document.getElementById('csvPreviewBody');
-    if (body) body.innerHTML = '<tr><td colspan="6" style="padding: 20px; text-align: center; color: #94a3b8;">업로드할 CSV 파일을 선택해 주세요.</td></tr>';
+    if (body) body.innerHTML = '<tr><td colspan="6" style="padding: 20px; text-align: center; color: #94a3b8;">업로드할 출결 xlsx 파일을 선택해 주세요.</td></tr>';
+    this._setCsvModalSaveUi('idle', '', true);
+    modal.style.display = 'flex';
+  }
+
+  _setCsvModalSaveUi(mode, text = '', disableApply = false) {
+    const statusEl = document.getElementById('csvUploadSaveStatus');
+    const applyBtn = document.getElementById('applyCsvUploadBtn');
+    const cancelBtn = document.getElementById('cancelCsvModalBtn');
+    const closeBtn = document.getElementById('closeCsvModalBtn');
+    const isBusy = mode === 'saving' || mode === 'saved';
+
+    if (statusEl) {
+      if (mode === 'idle' || !text) {
+        statusEl.style.display = 'none';
+        statusEl.textContent = '';
+      } else {
+        const colorMap = { saving: '#0369a1', saved: '#15803d', error: '#b91c1c' };
+        statusEl.style.display = 'block';
+        statusEl.style.color = colorMap[mode] || '#334155';
+        statusEl.textContent = text;
+      }
+    }
+    if (applyBtn) {
+      applyBtn.disabled = isBusy || disableApply;
+      applyBtn.textContent = mode === 'saving'
+        ? '저장 중...'
+        : (mode === 'saved' ? '저장 완료 ✅' : '출석부에 일괄 반영');
+    }
+    if (cancelBtn) cancelBtn.disabled = isBusy;
+    if (closeBtn) closeBtn.disabled = isBusy;
+  }
+
+  _renderCsvParsingLoading(message, subtext = '') {
+    const summary = document.getElementById('csvPreviewSummary');
+    const body = document.getElementById('csvPreviewBody');
     const applyBtn = document.getElementById('applyCsvUploadBtn');
     if (applyBtn) applyBtn.disabled = true;
-    modal.style.display = 'flex';
+    if (summary) {
+      summary.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;color:#0369a1;font-weight:700;">
+          <span style="display:inline-block;width:14px;height:14px;border:2px solid #bae6fd;border-top-color:#0284c7;border-radius:50%;animation:spin 0.8s linear infinite;flex-shrink:0;"></span>
+          <span>${escapeHtml(message)}</span>
+        </div>
+      `;
+    }
+    if (body) {
+      body.innerHTML = `
+        <tr>
+          <td colspan="6" style="padding: 36px 20px; text-align: center;">
+            <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;">
+              <div style="width:36px;height:36px;border:3px solid #e2e8f0;border-top-color:#0d9488;border-radius:50%;animation:spin 0.8s linear infinite;"></div>
+              <div style="font-size:13px;font-weight:700;color:#0f172a;">${escapeHtml(message)}</div>
+              ${subtext ? `<div style="font-size:11.5px;color:#64748b;">${escapeHtml(subtext)}</div>` : ''}
+            </div>
+          </td>
+        </tr>
+      `;
+    }
   }
 
   async handleCsvFilesSelected(fileList) {
     if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    this._selectedCsvFiles = files;
+    const parseSeq = (this._csvParseSeq = (this._csvParseSeq || 0) + 1);
+
+    const fileNamesEl = document.getElementById('csvDropFileNames');
+    if (fileNamesEl) {
+      fileNamesEl.textContent = `선택된 파일 (${files.length}개): ${files.map(f => f.name).join(', ')}`;
+    }
+
+    this._setCsvModalSaveUi('idle', '', true);
+    this._renderCsvParsingLoading(
+      `선택한 파일 (${files.length}개) 읽고 파싱하는 중...`,
+      '엑셀·CSV 데이터를 분석하고 있습니다.'
+    );
+    // 로딩 스피너가 화면에 먼저 그려지도록 1프레임 양보
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (this._csvParseSeq !== parseSeq) return;
+
     const banSel = document.getElementById('csvTargetBanSelect');
     const targetBan = parseInt(banSel?.value || '1', 10);
 
-    const allEntries = [];
-    for (const file of Array.from(fileList)) {
-      const text = await file.text();
-      const rows = SheetAPI.parseCsv(text);
-      const parsed = RollbookModel.parseHomeroomCsv(rows, targetBan, this.state.allStudents);
-      allEntries.push(...parsed);
-    }
-    this._parsedCsvEntries = allEntries;
+    try {
+      const parsedSources = [];
+      const fileReadIssues = [];
+      const hasExcelFile = files.some(f => /\.(xlsx|xls)$/i.test(f.name));
+      let xlsxModule = null;
+      if (hasExcelFile) {
+        xlsxModule = await import('xlsx');
+      }
 
-    const months = Array.from(new Set(allEntries.map(e => e.month).filter(Boolean))).sort();
-    const monthSel = document.getElementById('csvMonthFilterSelect');
-    if (monthSel) {
-      monthSel.innerHTML = `<option value="ALL">전체 월 일괄 반영 (${allEntries.length}건)</option>` +
-        months.map(m => `<option value="${m}">${m} (${allEntries.filter(e => e.month === m).length}건)</option>`).join('');
+      for (const file of files) {
+        try {
+          if (/\.(xlsx|xls)$/i.test(file.name)) {
+            const XLSX = xlsxModule?.default || xlsxModule;
+            const buf = await file.arrayBuffer();
+            const wb = XLSX.read(buf, { type: 'array', cellDates: true });
+            let pushedSheet = false;
+            for (const sheetName of wb.SheetNames || []) {
+              const ws = wb.Sheets[sheetName];
+              if (!ws) continue;
+              const sheetRows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: '' });
+              if (Array.isArray(sheetRows) && sheetRows.some(r => Array.isArray(r) && r.some(c => String(c || '').trim()))) {
+                parsedSources.push({ fileName: file.name, sheetName, rows: sheetRows });
+                pushedSheet = true;
+              }
+            }
+            if (!pushedSheet) {
+              fileReadIssues.push({
+                severity: 'error',
+                who: file.name,
+                when: '-',
+                message: '엑셀 파일에 읽을 수 있는 데이터 시트가 비어 있습니다.',
+                source: file.name
+              });
+            }
+          } else {
+            const text = await file.text();
+            parsedSources.push({ fileName: file.name, sheetName: '', rows: SheetAPI.parseCsv(text) });
+          }
+        } catch (err) {
+          fileReadIssues.push({
+            severity: 'error',
+            who: file.name,
+            when: '-',
+            message: `파일을 읽는 중 오류가 발생했습니다: ${err?.message || '알 수 없는 오류'}`,
+            source: file.name
+          });
+        }
+      }
+      if (this._csvParseSeq !== parseSeq) return;
+
+      // 1차 파싱으로 CSV 날짜 범위를 파악하고 해당 기간 기존 출석부 DB 기록을 동기화
+      const rawEntries = [];
+      for (const src of parsedSources) {
+        rawEntries.push(...RollbookModel.parseHomeroomCsv(src.rows, targetBan, this.state.allStudents));
+      }
+      // 해당 파일에 포함된 모든 월의 1일~말일 전체 범위 DB 기록을 동기화 (월말 누락/삭제 비교 포함)
+      const rawMonths = Array.from(new Set(rawEntries.map(e => e.month).filter(Boolean))).sort();
+      for (let mIdx = 0; mIdx < rawMonths.length; mIdx++) {
+        const ym = rawMonths[mIdx];
+        this._renderCsvParsingLoading(
+          `기존 출결 기록과 대조하는 중... (${mIdx + 1}/${rawMonths.length}개월 · ${ym})`,
+          '기존 사유·결석계 및 재업로드 삭제 대상을 확인하고 있습니다.'
+        );
+        const [yStr, mStr] = ym.split('-');
+        const lastDay = new Date(Number(yStr), Number(mStr), 0).getDate();
+        await this.ensureDateRangeLoaded(`${ym}-01`, `${ym}-${String(lastDay).padStart(2, '0')}`);
+        if (this._csvParseSeq !== parseSeq) return;
+      }
+
+      // 2차 파싱: 기존 출석부(attendanceOverrides)·결석계(registryMap) 사유와 자동 대조 + 상세 오류 수집
+      const parseIssues = [...fileReadIssues];
+      const allEntries = [];
+      for (const src of parsedSources) {
+        allEntries.push(...RollbookModel.parseHomeroomCsv(src.rows, targetBan, this.state.allStudents, {
+          overridesMap: this.state.attendanceOverrides,
+          registryMap: this.state.registryMap,
+          parseIssues,
+          fileName: src.fileName,
+          sheetName: src.sheetName
+        }));
+      }
+
+      // 동일 학생·날짜·교시 중복 행 탐지
+      const seenPeriodEntryMap = new Map();
+      allEntries.forEach(entry => {
+        if (!entry.studentId) return;
+        const dupSet = new Set();
+        (entry.periods || []).forEach(p => {
+          const k = `${entry.date}_${p}_${entry.studentId}`;
+          const prev = seenPeriodEntryMap.get(k);
+          if (prev) {
+            prev.duplicatePeriodWarning = true;
+            if (!prev.duplicatePeriods.includes(p)) prev.duplicatePeriods.push(p);
+            entry.duplicatePeriodWarning = true;
+            dupSet.add(p);
+          }
+          seenPeriodEntryMap.set(k, entry);
+        });
+        if (dupSet.size > 0) {
+          entry.duplicatePeriods = Array.from(dupSet);
+        }
+      });
+
+      this._parsedCsvEntries = allEntries;
+      this._csvParseIssues = parseIssues;
+
+      const months = Array.from(new Set(allEntries.map(e => e.month).filter(Boolean))).sort();
+      const monthSel = document.getElementById('csvMonthFilterSelect');
+      if (monthSel) {
+        monthSel.innerHTML = `<option value="ALL">전체 월 일괄 반영 (${allEntries.length}건)</option>` +
+          months.map(m => `<option value="${m}">${m} (${allEntries.filter(e => e.month === m).length}건)</option>`).join('');
+      }
+      this.renderCsvPreview();
+    } catch (err) {
+      if (this._csvParseSeq !== parseSeq) return;
+      console.error('Failed to parse uploaded files:', err);
+      const summary = document.getElementById('csvPreviewSummary');
+      const body = document.getElementById('csvPreviewBody');
+      if (summary) {
+        summary.innerHTML = `<div style="color:#b91c1c;font-weight:700;">⚠️ 파일 파싱/조회 중 오류가 발생했습니다: ${escapeHtml(err?.message || '알 수 없는 오류')}</div>`;
+      }
+      if (body) {
+        body.innerHTML = '<tr><td colspan="6" style="padding: 20px; text-align: center; color: #b91c1c;">파일을 처리하지 못했습니다. 다시 시도해 주세요.</td></tr>';
+      }
     }
-    this.renderCsvPreview();
+  }
+
+  _getCsvSyncDeletePreview(entries, monthFilter = 'ALL') {
+    const targetBan = parseInt(document.getElementById('csvTargetBanSelect')?.value || '1', 10);
+    const shouldSyncDelete = !!document.getElementById('csvSyncDeleteCheckbox')?.checked;
+    const diff = RollbookModel.findCsvSyncDeleteTargets(
+      entries,
+      this.state.attendanceOverrides,
+      targetBan,
+      this.state.allStudents,
+      monthFilter
+    );
+    return { targetBan, shouldSyncDelete, ...diff };
+  }
+
+  _renderCsvPreviewSummary(entries, monthFilter = 'ALL') {
+    const summary = document.getElementById('csvPreviewSummary');
+    if (!summary) return;
+
+    const matchedCount = entries.filter(e => e.matched).length;
+    const unmatchedCount = entries.length - matchedCount;
+    const inferredCount = entries.filter(e => e.inferredSource).length;
+    const issues = RollbookModel.collectCsvUploadIssues(entries, this._csvParseIssues || [], monthFilter);
+    const errorCount = issues.filter(i => i.severity === 'error').length;
+    const warningCount = issues.filter(i => i.severity === 'warning').length;
+    const { shouldSyncDelete, staleRecords, groupedSummary } = this._getCsvSyncDeletePreview(entries, monthFilter);
+
+    let headline = entries.length > 0
+      ? `총 ${entries.length}건 파싱 완료 (학생 매칭 성공: ${matchedCount}건 / 미매칭: ${unmatchedCount}건)`
+      : '파싱된 출결 행이 없습니다.';
+    if (inferredCount > 0) {
+      headline += ` · 기존 사유 자동연동 ${inferredCount}건`;
+    }
+
+    let detailHtml = '';
+    if (issues.length > 0) {
+      const labelParts = [];
+      if (errorCount > 0) labelParts.push(`오류 ${errorCount}건`);
+      if (warningCount > 0) labelParts.push(`확인 필요 ${warningCount}건`);
+      const itemsHtml = issues.map(item => {
+        const isErr = item.severity === 'error';
+        const tagBg = isErr ? '#fee2e2' : '#fef3c7';
+        const tagColor = isErr ? '#991b1b' : '#92400e';
+        const tagLabel = isErr ? '오류' : '확인';
+        return `<li style="margin: 2px 0; line-height: 1.45;">
+          <span style="display:inline-block;padding:0 5px;border-radius:4px;background:${tagBg};color:${tagColor};font-size:10px;font-weight:800;margin-right:4px;">${tagLabel}</span>
+          <strong>${escapeHtml(item.who)}</strong>
+          <span style="color:#64748b;">[${escapeHtml(item.when)}]</span>
+          — ${escapeHtml(item.detail)}
+        </li>`;
+      }).join('');
+
+      detailHtml = `
+        <div style="margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: ${errorCount > 0 ? '#fef2f2' : '#fffbeb'}; border: 1px solid ${errorCount > 0 ? '#fecaca' : '#fde68a'}; color: ${errorCount > 0 ? '#991b1b' : '#92400e'}; font-size: 11.5px; font-weight: 500; max-height: 110px; overflow-y: auto;">
+          <div style="font-weight: 700; margin-bottom: 4px;">⚠️ ${labelParts.join(' · ')} — 상세 내역</div>
+          <ul style="margin: 0; padding-left: 16px; list-style: disc;">${itemsHtml}</ul>
+        </div>
+      `;
+    } else if (entries.length > 0) {
+      detailHtml = `<div style="margin-top: 4px; font-size: 11.5px; color: #15803d;">✅ 파싱 오류 및 확인 필요 항목 없음</div>`;
+    }
+
+    let deleteHtml = '';
+    if (staleRecords.length > 0) {
+      if (shouldSyncDelete) {
+        const delItemsHtml = groupedSummary.map(g => {
+          const who = `${g.num ? `${g.num}번 ` : ''}${g.name || '(이름 없음)'}`;
+          const periodsLabel = g.periods.join(',');
+          return `<li style="margin: 2px 0; line-height: 1.4;">
+            <strong>${escapeHtml(who)}</strong>
+            <span style="color:#64748b;">[${escapeHtml(g.date)} (${escapeHtml(periodsLabel)})]</span>
+            — 기존 '${escapeHtml(g.status)}' 삭제 예정
+          </li>`;
+        }).join('');
+        deleteHtml = `
+          <div style="margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: #fff1f2; border: 1px solid #fecdd3; color: #9f1239; font-size: 11.5px; font-weight: 500; max-height: 100px; overflow-y: auto;">
+            <div style="font-weight: 700; margin-bottom: 4px;">🗑️ 새 파일에 없어 삭제 예정인 기존 기록 ${groupedSummary.length}명·일 (${staleRecords.length}개 교시)</div>
+            <ul style="margin: 0; padding-left: 16px; list-style: disc;">${delItemsHtml}</ul>
+          </div>
+        `;
+      } else {
+        deleteHtml = `<div style="margin-top: 4px; font-size: 11.5px; color: #475569;">ℹ️ 새 파일에 없는 기존 기록 ${groupedSummary.length}건(${staleRecords.length}개 교시)이 유지됩니다.</div>`;
+      }
+    }
+
+    summary.innerHTML = `<div>${escapeHtml(headline)}</div>${detailHtml}${deleteHtml}`;
   }
 
   renderCsvPreview() {
     const body = document.getElementById('csvPreviewBody');
-    const summary = document.getElementById('csvPreviewSummary');
     const applyBtn = document.getElementById('applyCsvUploadBtn');
     const monthFilter = document.getElementById('csvMonthFilterSelect')?.value || 'ALL';
     if (!body) return;
@@ -3027,33 +3782,59 @@ class App {
     const entries = (this._parsedCsvEntries || []).filter(e => monthFilter === 'ALL' || e.month === monthFilter);
     this._filteredCsvEntries = entries;
 
+    this._renderCsvPreviewSummary(entries, monthFilter);
+    const { shouldSyncDelete, staleRecords } = this._getCsvSyncDeletePreview(entries, monthFilter);
+    const hasDeletions = shouldSyncDelete && staleRecords.length > 0;
+
     if (entries.length === 0) {
       body.innerHTML = '<tr><td colspan="6" style="padding: 20px; text-align: center; color: #94a3b8;">표시할 데이터가 없습니다.</td></tr>';
-      if (applyBtn) applyBtn.disabled = true;
+      if (applyBtn) applyBtn.disabled = !hasDeletions;
       return;
     }
 
     const matchedCount = entries.filter(e => e.matched).length;
-    if (summary) {
-      summary.textContent = `총 ${entries.length}건 파싱 완료 (학생 매칭 성공: ${matchedCount}건 / 미매칭: ${entries.length - matchedCount}건)`;
-    }
-    if (applyBtn) applyBtn.disabled = matchedCount === 0;
+    if (applyBtn) applyBtn.disabled = matchedCount === 0 && !hasDeletions;
 
     const statusOptions = [
       { v: '병', l: '질병 (병)' },
       { v: '인(생리)', l: '인정 (생리통)' },
-      { v: '인(체험)', l: '인정 (체험학습)' },
+      { v: '인(체험)', l: '인정 (체험학습·대학탐방)' },
+      { v: '인(공결)', l: '인정 (공결·대입면접·위탁)' },
       { v: '인(전염병)', l: '인정 (전염병)' },
       { v: '인(경조사)', l: '인정 (경조사)' },
       { v: '미', l: '미인정 (미)' },
+      { v: '미(미입력)', l: '미입력 · 미(통계제외)' },
       { v: '기', l: '기타 (기)' }
     ];
 
-    body.innerHTML = entries.map((e, idx) => `
-      <tr style="${e.matched ? '' : 'background: #fef2f2;'}">
+    const sourceLabelMap = {
+      rollbook: '출석부 연동',
+      registry: '결석계 연동',
+      weekly: '고정일정 연동'
+    };
+
+    const makeBadge = (text, bg, color, extraClass = '') =>
+      `<span class="${extraClass}" style="display:inline-block;margin-left:4px;padding:1px 5px;border-radius:4px;background:${bg};color:${color};font-size:10px;font-weight:700;">${text}</span>`;
+
+    body.innerHTML = entries.map((e, idx) => {
+      const hasWarning = e.reasonMissingWarning || e.pendingMissingWarning || e.unknownCategoryWarning || e.periodFallbackWarning || e.duplicatePeriodWarning;
+      const rowBg = !e.matched ? 'background: #fef2f2;' : (hasWarning ? 'background: #fffbeb;' : '');
+      const badges = [];
+      if (!e.matched) badges.push(makeBadge('학생 미매칭', '#fee2e2', '#991b1b'));
+      if (e.inferredSource) badges.push(makeBadge(sourceLabelMap[e.inferredSource] || '자동연동', '#e0f2fe', '#0369a1'));
+      if (e.matched && e.reasonMissingWarning) badges.push(makeBadge('사유 미입력 확인', '#fef3c7', '#b45309', 'csv-missing-badge'));
+      if (e.pendingMissingWarning || RollbookModel.isPendingMissingAttendanceStatus(e.status)) {
+        badges.push(makeBadge('구분·사유 미입력(통계제외)', '#fef3c7', '#b45309', 'csv-pending-badge'));
+      }
+      if (e.unknownCategoryWarning) badges.push(makeBadge('구분 확인', '#fef3c7', '#b45309'));
+      if (e.periodFallbackWarning) badges.push(makeBadge('교시 확인', '#fef3c7', '#b45309'));
+      if (e.duplicatePeriodWarning) badges.push(makeBadge('중복 교시', '#fef3c7', '#b45309'));
+
+      return `
+      <tr style="${rowBg}">
         <td style="padding: 4px 6px;">${escapeHtml(e.date)}</td>
         <td style="padding: 4px 6px;">${escapeHtml(String(e.num))}번 ${escapeHtml(e.name)}${e.matched ? '' : ' ⚠️'}</td>
-        <td style="padding: 4px 6px;">${escapeHtml(e.catText)}</td>
+        <td style="padding: 4px 6px;">${escapeHtml(e.catText || '(공란)')}${badges.join('')}</td>
         <td style="padding: 4px 6px;">
           <select class="styled-select csv-row-status" data-idx="${idx}" style="font-size: 11px; padding: 2px 4px;">
             ${statusOptions.map(o => `<option value="${o.v}" ${e.status === o.v ? 'selected' : ''}>${o.l}</option>`).join('')}
@@ -3061,35 +3842,95 @@ class App {
         </td>
         <td style="padding: 4px 6px;">${escapeHtml(e.periods.join(','))}</td>
         <td style="padding: 4px 6px;">
-          <input type="text" class="styled-input csv-row-reason" data-idx="${idx}" value="${escapeHtml(e.reason)}" style="font-size: 11px; padding: 2px 4px;" />
+          <input type="text" class="styled-input csv-row-reason" data-idx="${idx}" value="${escapeHtml(e.reason)}" placeholder="${e.reasonMissingWarning ? '예: 대입 면접, 대학 탐방 등' : ''}" style="font-size: 11px; padding: 2px 4px;" />
         </td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
 
     body.querySelectorAll('.csv-row-status').forEach(sel => {
       sel.addEventListener('change', () => {
         const idx = parseInt(sel.dataset.idx, 10);
-        if (entries[idx]) entries[idx].status = sel.value;
+        const entry = entries[idx];
+        if (entry) {
+          entry.status = sel.value;
+          entry.manualStatusEdited = true;
+          entry.pendingMissingWarning = RollbookModel.isPendingMissingAttendanceStatus(sel.value);
+          const rowEl = sel.closest('tr');
+          if (!entry.pendingMissingWarning) {
+            rowEl?.querySelector('.csv-pending-badge')?.remove();
+            const stillHasWarn = entry.reasonMissingWarning || entry.unknownCategoryWarning || entry.periodFallbackWarning || entry.duplicatePeriodWarning;
+            if (rowEl && entry.matched && !stillHasWarn) rowEl.style.background = '';
+          }
+          this._renderCsvPreviewSummary(entries, monthFilter);
+        }
       });
     });
     body.querySelectorAll('.csv-row-reason').forEach(inp => {
       inp.addEventListener('input', () => {
         const idx = parseInt(inp.dataset.idx, 10);
-        if (entries[idx]) entries[idx].reason = inp.value;
+        const entry = entries[idx];
+        if (!entry) return;
+        entry.reason = inp.value;
+        if (RollbookModel.isApprovedCsvCategory(entry.catText)) {
+          if (inp.value.trim()) {
+            if (!entry.manualStatusEdited) {
+              const matchedStudent = (this.state.allStudents || []).find(s => String(s.studentId) === String(entry.studentId));
+              entry.status = RollbookModel.classifyCsvAttendanceStatus(entry.catText, inp.value, matchedStudent);
+            }
+            const rowEl = inp.closest('tr');
+            const statusSel = rowEl?.querySelector('.csv-row-status');
+            if (statusSel) statusSel.value = entry.status;
+            entry.reasonMissingWarning = false;
+            const stillHasWarn = entry.unknownCategoryWarning || entry.periodFallbackWarning || entry.duplicatePeriodWarning;
+            if (rowEl && entry.matched && !stillHasWarn) rowEl.style.background = '';
+            rowEl?.querySelector('.csv-missing-badge')?.remove();
+          } else if (!entry.inferredSource) {
+            entry.reasonMissingWarning = true;
+          }
+          this._renderCsvPreviewSummary(entries, monthFilter);
+        }
       });
     });
   }
 
   async applyCsvUpload() {
-    const entries = (this._filteredCsvEntries || []).filter(e => e.matched && e.studentId);
-    if (entries.length === 0) return;
+    if (this._isCsvSaving) return;
+    const filteredAll = this._filteredCsvEntries || [];
+    const entries = filteredAll.filter(e => e.matched && e.studentId);
+    const monthFilter = document.getElementById('csvMonthFilterSelect')?.value || 'ALL';
+    const { shouldSyncDelete, staleRecords } = this._getCsvSyncDeletePreview(filteredAll, monthFilter);
 
+    if (entries.length === 0 && (!shouldSyncDelete || staleRecords.length === 0)) return;
+
+    const deleteKeys = [];
+    const upsertRecs = [];
     const recordsToSave = [];
     const nowIso = new Date().toISOString();
+
+    if (shouldSyncDelete && staleRecords.length > 0) {
+      staleRecords.forEach(rec => {
+        deleteKeys.push(rec.key);
+        recordsToSave.push({
+          key: rec.key,
+          date: rec.date,
+          period: rec.period,
+          studentId: rec.studentId,
+          ban: rec.ban,
+          num: rec.num,
+          name: rec.name,
+          room: rec.room,
+          status: '',
+          reason: '',
+          action: 'delete'
+        });
+      });
+    }
 
     entries.forEach(entry => {
       entry.periods.forEach(p => {
         const key = `${entry.date}_${p}_${entry.studentId}`;
+        const existingRec = this.state.attendanceOverrides.get(key);
         const rec = {
           key,
           date: entry.date,
@@ -3100,20 +3941,37 @@ class App {
           name: entry.name,
           room: `${entry.ban}반`,
           status: entry.status,
-          reason: entry.reason || '',
+          reason: entry.reason || existingRec?.reason || '',
           updatedAt: nowIso
         };
-        this.state.attendanceOverrides.set(key, rec);
+        upsertRecs.push(rec);
         recordsToSave.push(rec);
       });
     });
 
     const modal = document.getElementById('homeroomCsvUploadModal');
-    if (modal) modal.style.display = 'none';
-    this.renderContent();
+    this._isCsvSaving = true;
+    this._setCsvModalSaveUi('saving', `☁️ 저장 중... (${recordsToSave.length}건)`);
 
-    if (recordsToSave.length > 0) {
-      this.scheduleSaveToGas(recordsToSave);
+    try {
+      if (recordsToSave.length > 0) {
+        await SheetAPI.saveAttendanceRecords(recordsToSave);
+      }
+
+      deleteKeys.forEach(k => this.state.attendanceOverrides.delete(k));
+      upsertRecs.forEach(rec => this.state.attendanceOverrides.set(rec.key, rec));
+
+      this._setCsvModalSaveUi('saved', '✅ 저장 완료!');
+      this.renderContent();
+
+      await new Promise(resolve => setTimeout(resolve, 600));
+      this._isCsvSaving = false;
+      this._setCsvModalSaveUi('idle', '');
+      if (modal) modal.style.display = 'none';
+    } catch (err) {
+      console.error('Failed to apply CSV/XLSX upload:', err);
+      this._isCsvSaving = false;
+      this._setCsvModalSaveUi('error', `⚠️ 저장 실패: ${err?.message || '권한/네트워크 확인 후 다시 시도해 주세요.'}`);
     }
   }
 }

@@ -1,3 +1,25 @@
+import { supabase } from '../utils/supabaseClient.js';
+
+function getRollbookSecretToken() {
+  try {
+    const ticketStr = sessionStorage.getItem('pcm_guest_ticket');
+    if (ticketStr) {
+      const t = JSON.parse(ticketStr);
+      if (t && (t.moduleId === 'rollbook' || t.moduleId === 'rollbook_teacher') && t.token) {
+        return String(t.token).trim();
+      }
+    }
+  } catch (e) {}
+  try {
+    if (typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      const sec = sp.get('sec') || sp.get('token');
+      if (sec) return String(sec).trim();
+    }
+  } catch (e) {}
+  return '';
+}
+
 /**
  * ─────────────────────────────────────────────────────────────────────────────
  * [통합 환경 설정] 선택교과 출석관리 및 결석계 관리 시스템
@@ -87,34 +109,246 @@ export const SheetAPI = {
   },
 
   /**
-   * Fetch sheet data via gviz JSONP or CSV
+   * Fetch rollbook attendance records for a specific date range (YYYY-MM-DD ~ YYYY-MM-DD) with pagination
+   * - SECURITY DEFINER RPC(get_rollbook_records)를 사용해 로그인/시크릿토큰 모든 환경에서 일관되게 조회
+   * - options.ban / options.studentIds: 특정 반 선택 시 해당 반(ban 또는 student_id) 행만 필터
+   * - options.statusMode: 전체 반 조회에서 'experience'면 체험·사유 행만 필터
    */
-  async loadAllData() {
+  async fetchAttendanceRecordsByRange(startDate, endDate, options = {}) {
+    if (!supabase) {
+      throw new Error('Supabase 클라이언트가 초기화되지 않았습니다.');
+    }
+    const sDate = String(startDate || '').trim();
+    const eDate = String(endDate || '').trim();
+    if (!sDate || !eDate) return [];
+
+    const banFilter = (options.ban && String(options.ban) !== 'all') ? String(options.ban).trim() : '';
+    const studentIds = Array.isArray(options.studentIds)
+      ? Array.from(new Set(options.studentIds.map(id => String(id || '').trim()).filter(Boolean)))
+      : [];
+    const statusMode = options.statusMode || 'all';
+    const secretToken = getRollbookSecretToken() || null;
+
+    const quoteOrVal = (v) => `"${String(v).replace(/"/g, '')}"`;
+    const runRpcQuery = async (applyFilter) => {
+      const rows = [];
+      const PAGE_SIZE = 1000;
+      let offset = 0;
+
+      while (true) {
+        let query = supabase
+          .rpc('get_rollbook_records', {
+            p_start_date: sDate,
+            p_end_date: eDate,
+            p_secret_token: secretToken
+          });
+
+        if (applyFilter) {
+          if (banFilter) {
+            const banVariants = [banFilter, `${banFilter}반`];
+            const parts = [`ban.in.(${banVariants.map(quoteOrVal).join(',')})`];
+            if (studentIds.length > 0) {
+              parts.push(`student_id.in.(${studentIds.map(quoteOrVal).join(',')})`);
+            }
+            query = query.or(parts.join(','));
+          } else if (statusMode === 'experience') {
+            query = query.or('status.ilike.*체험*,status.eq.체,period.eq.사유');
+          }
+        }
+
+        const { data, error } = await query.range(offset, offset + PAGE_SIZE - 1);
+        if (error) {
+          const err = new Error(`출결기록 조회 실패: ${error.message || '권한 또는 네트워크 오류'}`);
+          err.code = error.code;
+          throw err;
+        }
+
+        const batch = Array.isArray(data) ? data : [];
+        rows.push(...batch);
+        if (batch.length < PAGE_SIZE) break;
+        offset += PAGE_SIZE;
+      }
+
+      return rows;
+    };
+
+    const filterRowsInJs = (rows) => {
+      if (!banFilter) return rows;
+      const idSet = new Set(studentIds);
+      const targetBanNum = Number(banFilter);
+      return rows.filter((r) => {
+        const sid = String(r.student_id || '').trim();
+        if (sid && idSet.has(sid)) return true;
+        const rawBan = String(r.ban || '').trim();
+        if (rawBan === banFilter || rawBan === `${banFilter}반`) return true;
+        const parsedBan = parseInt(rawBan, 10);
+        if (!isNaN(parsedBan) && !isNaN(targetBanNum) && parsedBan === targetBanNum) return true;
+        const keyParts = String(r.record_key || '').split('_');
+        if (keyParts.length >= 3 && idSet.has(keyParts.slice(2).join('_'))) return true;
+        return false;
+      });
+    };
+
+    const hasServerFilter = !!(banFilter || statusMode === 'experience');
+    if (hasServerFilter) {
+      try {
+        return await runRpcQuery(true);
+      } catch (err) {
+        if (err && (err.code === '42501' || String(err.message || '').includes('rollbook_unauthorized'))) {
+          throw err;
+        }
+        console.warn('Filtered RPC query failed, falling back to full RPC + JS filter:', err);
+      }
+    }
+
+    const allRows = await runRpcQuery(false);
+    return filterRowsInJs(allRows);
+  },
+
+  /**
+   * Fetch rollbook attendance records for an academic year (March ~ Feb) from Supabase RPC with pagination
+   */
+  async fetchAttendanceRecordsByYear(academicYear = 2026) {
+    const y = Number(academicYear) || 2026;
+    const isLeap = ((y + 1) % 4 === 0 && ((y + 1) % 100 !== 0 || (y + 1) % 400 === 0));
+    return this.fetchAttendanceRecordsByRange(`${y}-03-01`, `${y + 1}-02-${isLeap ? '29' : '28'}`);
+  },
+
+  async _fetchNumberConfig(configKey, localKey, defaultValue) {
+    try {
+      if (supabase) {
+        const { data, error } = await supabase
+          .from('config')
+          .select('value')
+          .eq('key', configKey)
+          .maybeSingle();
+        if (!error && data && data.value !== undefined && data.value !== null) {
+          const n = Number(data.value);
+          if (!isNaN(n) && n > 0) {
+            localStorage.setItem(localKey, String(n));
+            return n;
+          }
+        }
+      }
+    } catch (e) {
+      console.warn(`Failed to fetch ${configKey} from config:`, e);
+    }
+    const cached = Number(localStorage.getItem(localKey));
+    return (!isNaN(cached) && cached > 0) ? cached : defaultValue;
+  },
+
+  /**
+   * Fetch annual field-trip (교외체험학습) allowed limit days from Supabase config (default 20)
+   */
+  fetchExperienceLimitDays() {
+    return this._fetchNumberConfig('rollbook_experience_limit_days', 'pcm_rollbook_experience_limit_days', 20);
+  },
+
+  /**
+   * Fetch annual academic days (학사일정 수업일수) from Supabase config (default 190)
+   */
+  fetchAcademicDays() {
+    return this._fetchNumberConfig('rollbook_academic_days', 'pcm_rollbook_academic_days', 190);
+  },
+
+  _getSheetCacheKey() {
+    return `rollbook_sheet_cache_${this.sheetId}`;
+  },
+
+  _readSheetCache() {
+    try {
+      const raw = localStorage.getItem(this._getSheetCacheKey());
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.attendanceCsv && parsed.holidaysCsv !== undefined) {
+        return parsed;
+      }
+    } catch (e) {}
+    return null;
+  },
+
+  _writeSheetCache(attendanceCsv, holidaysCsv) {
+    try {
+      localStorage.setItem(this._getSheetCacheKey(), JSON.stringify({
+        attendanceCsv,
+        holidaysCsv,
+        savedAt: Date.now()
+      }));
+    } catch (e) {}
+  },
+
+  async fetchFreshSheetsAndUpdateCache() {
+    const [attData, holData] = await Promise.all([
+      this.fetchSheetCsv(this.gidAttendance),
+      this.fetchSheetCsv(this.gidHolidays)
+    ]);
+    this._writeSheetCache(attData, holData);
+    return { attendanceCsv: attData, holidaysCsv: holData };
+  },
+
+  /**
+   * Fetch sheet data (출결사항, 행사및휴일) from Google Sheets (with SWR cache) + 출결기록 from Supabase (range-limited)
+   */
+  async loadAllData(options = {}) {
+    const opts = (typeof options === 'object' && options !== null) ? options : { academicYear: options };
+    const forceRefresh = !!opts.forceRefresh;
     let attendanceCsv = '';
     let holidaysCsv = '';
-    let recordsCsv = '';
+    let attendanceRecords = [];
+    let experienceLimitDays = 20;
+    let academicDays = 190;
+    let fromSheetCache = false;
     let isLive = false;
 
+    const targetYear = Number(opts.academicYear) || (() => {
+      const now = new Date();
+      return (now.getMonth() + 1) >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+    })();
+    const startDate = opts.startDate || `${targetYear}-03-01`;
+    const endDate = opts.endDate || `${targetYear + 1}-02-28`;
+
+    const cachedSheets = !forceRefresh ? this._readSheetCache() : null;
+
     try {
-      // Live fetch for attendance, holidays, and records sheet
-      const [attData, holData, recData] = await Promise.all([
-        this.fetchSheetCsv(this.gidAttendance),
-        this.fetchSheetCsv(this.gidHolidays),
-        this.fetchSheetByName(this.sheetNameRecords).catch(() => '')
-      ]);
-      attendanceCsv = attData;
-      holidaysCsv = holData;
-      recordsCsv = recData;
-      isLive = true;
+      if (cachedSheets) {
+        const [supaRecords, expLimit, acadDays] = await Promise.all([
+          this.fetchAttendanceRecordsByRange(startDate, endDate),
+          this.fetchExperienceLimitDays(),
+          this.fetchAcademicDays()
+        ]);
+        attendanceCsv = cachedSheets.attendanceCsv;
+        holidaysCsv = cachedSheets.holidaysCsv;
+        attendanceRecords = supaRecords;
+        experienceLimitDays = expLimit;
+        academicDays = acadDays;
+        fromSheetCache = true;
+        isLive = true;
+      } else {
+        const [sheetRes, supaRecords, expLimit, acadDays] = await Promise.all([
+          this.fetchFreshSheetsAndUpdateCache(),
+          this.fetchAttendanceRecordsByRange(startDate, endDate),
+          this.fetchExperienceLimitDays(),
+          this.fetchAcademicDays()
+        ]);
+        attendanceCsv = sheetRes.attendanceCsv;
+        holidaysCsv = sheetRes.holidaysCsv;
+        attendanceRecords = supaRecords;
+        experienceLimitDays = expLimit;
+        academicDays = acadDays;
+        isLive = true;
+      }
     } catch (err) {
-      console.error('Live Google Sheets fetch failed:', err);
+      console.error('Data load failed:', err);
       throw err;
     }
 
     return {
       attendanceCsv,
       holidaysCsv,
-      recordsCsv,
+      attendanceRecords,
+      experienceLimitDays,
+      academicDays,
+      fromSheetCache,
       isLive,
       timestamp: new Date()
     };
@@ -188,45 +422,48 @@ export const SheetAPI = {
   },
 
   /**
-   * Send attendance override records to Google Apps Script Web App (supports chunked batching)
-   * @param {Array|Object} records [{ key, date, period, studentId, ban, num, name, room, status, reason }]
+   * Save attendance override records to Supabase via secure RPC (deduplicated & chunked)
+   * @param {Array|Object} records [{ key, date, period, studentId, ban, num, name, room, status, reason, docSubmitted, action }]
    */
   async saveAttendanceRecords(records) {
-    const url = this.getGasUrl();
-    if (!url) {
-      console.warn('Google Apps Script Web App URL이 설정되지 않았습니다.');
-      return { status: 'no_gas_url', message: 'GAS URL 미설정' };
+    if (!supabase) {
+      throw new Error('Supabase 클라이언트가 초기화되지 않았습니다.');
     }
+    const rawList = Array.isArray(records) ? records : [records];
+    if (rawList.length === 0) return { status: 'success', upserted: 0, deleted: 0 };
 
-    const list = Array.isArray(records) ? records : [records];
+    const dedupMap = new Map();
+    rawList.forEach(rec => {
+      if (!rec) return;
+      const key = String(rec.key || `${rec.date}_${rec.period}_${rec.studentId}`).trim();
+      if (!key) return;
+      dedupMap.set(key, { ...rec, key });
+    });
+    const list = Array.from(dedupMap.values());
+    if (list.length === 0) return { status: 'success', upserted: 0, deleted: 0 };
+
+    const secretToken = getRollbookSecretToken() || null;
     const CHUNK_SIZE = 200;
-    let lastResult = { status: 'success', count: 0 };
+    let totalUpserted = 0;
+    let totalDeleted = 0;
 
     for (let i = 0; i < list.length; i += CHUNK_SIZE) {
       const chunk = list.slice(i, i + CHUNK_SIZE);
-      const payload = Array.isArray(records) ? { records: chunk } : chunk[0];
-
-      // Use text/plain to avoid CORS preflight OPTIONS check in GAS Web App
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8'
-        },
-        body: JSON.stringify(payload)
+      const { data, error } = await supabase.rpc('save_rollbook_records', {
+        p_records: chunk,
+        p_secret_token: secretToken
       });
 
-      if (!response.ok) {
-        throw new Error(`GAS POST failed with HTTP ${response.status}`);
+      if (error) {
+        throw new Error(`출결기록 저장 실패: ${error.message || '권한 또는 네트워크 오류'}`);
       }
-
-      try {
-        lastResult = await response.json();
-      } catch (e) {
-        lastResult = { status: 'success', raw: true };
+      if (data && typeof data === 'object') {
+        totalUpserted += Number(data.upserted || 0);
+        totalDeleted += Number(data.deleted || 0);
       }
     }
 
-    return lastResult;
+    return { status: 'success', upserted: totalUpserted, deleted: totalDeleted };
   },
 
   /**

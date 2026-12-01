@@ -14,7 +14,7 @@
           </div>
           <div class="flex flex-col leading-tight">
             <span class="text-[11px] font-extrabold text-teal-600 tracking-tight">{{ schoolName }}</span>
-            <span class="text-sm font-bold text-slate-900 truncate">선택교과 출석관리</span>
+            <span class="text-sm font-bold text-slate-900 truncate">학년 출석관리</span>
           </div>
         </div>
         <button
@@ -75,6 +75,44 @@
           <div class="space-y-1">
             <button
               v-for="item in serviceMenus"
+              :key="item.key"
+              :id="item.id"
+              :data-view="item.key"
+              @click="handleMenuClick(item.key)"
+              :title="item.label + (item.sub ? ' (' + item.sub + ')' : '')"
+              :class="[
+                'nav-btn rb-sidebar-nav-btn w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-all duration-150 cursor-pointer border-none text-left',
+                activeView === item.key
+                  ? 'active bg-teal-600 text-white font-bold shadow-sm'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 font-medium',
+                collapsed ? 'justify-center px-0' : 'justify-start'
+              ]"
+            >
+              <span class="text-base shrink-0">{{ item.icon }}</span>
+              <span v-if="!collapsed" class="truncate flex-1">{{ item.label }}</span>
+              <span
+                v-if="!collapsed && item.sub"
+                :class="[
+                  'text-[10px] font-semibold px-1.5 py-0.5 rounded',
+                  activeView === item.key
+                    ? 'bg-teal-700/80 text-teal-100'
+                    : (item.highlight ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-500')
+                ]"
+              >
+                {{ item.sub }}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 그룹 3: 출석 통계 -->
+        <div>
+          <div v-if="!collapsed" class="text-[11px] font-bold text-slate-400 uppercase tracking-wider px-3 mb-1.5">
+            출석 통계
+          </div>
+          <div class="space-y-1">
+            <button
+              v-for="item in statsMenus"
               :key="item.key"
               :id="item.id"
               :data-view="item.key"
@@ -209,17 +247,17 @@
           </div>
         </div>
 
-        <!-- 우측 상태 지표 배지들 -->
-        <div class="flex items-center gap-2 sm:gap-3 shrink-0">
+        <!-- 우측 상태 지표 배지 & 주요 액션 버튼 -->
+        <div class="flex items-center gap-2 shrink-0">
           <div id="todayBadge" class="status-badge status-today">
             <span>📅</span> 오늘: 계산 중...
           </div>
-          <div id="syncStatus" class="status-badge status-live">
-            <span class="status-dot"></span>데이터 준비 중...
-          </div>
-          <div id="saveStatus" class="status-badge status-saved" style="display: none;">
-            <span>☁️</span> <span id="saveStatusText">저장됨</span>
-          </div>
+          <button type="button" id="openCsvUploadModalBtn" class="pill-btn" style="background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; font-weight: 700;" title="반별 월별 출결 현황 엑셀(.xlsx) 일괄 업로드">
+            📂 출결 xlsx 업로드
+          </button>
+          <button type="button" id="openFutureScheduleBtn" class="pill-btn" style="background: #f0fdf4; color: #15803d; border-color: #bbf7d0; font-weight: 700;" title="미래 일정/결석 사전 등록 및 원클릭 전 교시 표시">
+            📅 일정·결석 사전등록
+          </button>
         </div>
       </header>
 
@@ -439,6 +477,7 @@
                     <option value="병">질병 (병결·병지각)</option>
                     <option value="인(생리)">출석인정 (생리통)</option>
                     <option value="인(체험)">출석인정 (교외체험학습)</option>
+                    <option value="인(공결)">출석인정 (공결·위탁·대회 등)</option>
                     <option value="인(전염병)">출석인정 (법정전염병)</option>
                     <option value="인(경조사)">출석인정 (경조사)</option>
                     <option value="미">미인정 (무단)</option>
@@ -452,6 +491,8 @@
                   <option value="">-- 표준 사유 선택 --</option>
                   <option value="생리통">생리통 (출석인정)</option>
                   <option value="학교장허가 교외체험학습">학교장허가 교외체험학습 (출석인정)</option>
+                  <option value="대입 면접/실기">대입 면접 · 실기 · 논술 (출석인정 공결)</option>
+                  <option value="직업 위탁 교육">직업 위탁 교육 / 공결 (출석인정)</option>
                   <option value="법정전염병">법정전염병 · 독감 등 (출석인정)</option>
                   <option value="경조사">경조사 (출석인정)</option>
                   <option value="감기/몸살">감기/몸살 (질병)</option>
@@ -477,20 +518,52 @@
           </div>
         </div>
 
-        <!-- 반별 다중 월 출결 CSV 업로드 모달 -->
+        <!-- 반별 다중 월 출결 xlsx 업로드 모달 -->
         <div class="modal-backdrop no-print" id="homeroomCsvUploadModal" style="display: none;">
-          <div class="modal-dialog" style="max-width: 780px; background: #ffffff;">
+          <div class="modal-dialog" style="max-width: 820px; background: #ffffff;">
             <div class="modal-header">
               <div class="modal-title-group">
                 <span class="modal-icon">📂</span>
                 <div>
-                  <h3 class="modal-title">반별 출결 현황 CSV 일괄 업로드</h3>
-                  <p class="modal-desc">여러 달의 CSV 파일을 한 번에 올려 원적학급 출석부·사유·선택과목 출석부에 반영합니다.</p>
+                  <h3 class="modal-title">반별 출결 현황 xlsx 일괄 업로드</h3>
+                  <p class="modal-desc">NEIS에서 내려받은 출결 현황 엑셀(.xlsx) 파일을 한 번에 올려 원적학급 출석부·사유·선택과목 출석부에 반영합니다.</p>
                 </div>
               </div>
               <button type="button" class="modal-close-btn" id="closeCsvModalBtn" title="닫기">&times;</button>
             </div>
             <div class="modal-body" style="display: flex; flex-direction: column; gap: 12px;">
+              <!-- NEIS 다운로드 도움말 -->
+              <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 11px 14px; font-size: 12px; color: #1e3a8a; line-height: 1.65;">
+                <div style="font-weight: 800; color: #1d4ed8; margin-bottom: 5px; display: flex; align-items: center; gap: 6px;">
+                  <span>💡</span>
+                  <span>NEIS 출결 xlsx 파일 다운로드 방법</span>
+                </div>
+                <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-weight: 600;">
+                  <span style="background:#ffffff;border:1px solid #bfdbfe;padding:1px 7px;border-radius:6px;">NEIS</span>
+                  <span>&gt;</span>
+                  <span style="background:#ffffff;border:1px solid #bfdbfe;padding:1px 7px;border-radius:6px;">출결현황및통계</span>
+                  <span>&gt;</span>
+                  <span style="background:#ffffff;border:1px solid #bfdbfe;padding:1px 7px;border-radius:6px;">학급별출결현황</span>
+                  <span>&gt;</span>
+                  <span style="background:#ffffff;border:1px solid #bfdbfe;padding:1px 7px;border-radius:6px;">월별선택</span>
+                  <span>&gt;</span>
+                  <span style="background:#fef3c7;border:1px solid #fcd34d;color:#92400e;padding:1px 7px;border-radius:6px;font-weight:800;">인정내역 포함 체크</span>
+                  <span>&gt;</span>
+                  <span style="background:#ffffff;border:1px solid #bfdbfe;padding:1px 7px;border-radius:6px;">조회</span>
+                  <span>&gt;</span>
+                  <span style="background:#ffffff;border:1px solid #bfdbfe;padding:1px 7px;border-radius:6px;">월별선택</span>
+                  <span>&gt;</span>
+                  <span style="background:#fee2e2;border:1px solid #fca5a5;color:#991b1b;padding:1px 7px;border-radius:6px;font-weight:800;">셀병합 체크 해제</span>
+                  <span>&gt;</span>
+                  <span style="background:#ffffff;border:1px solid #bfdbfe;padding:1px 7px;border-radius:6px;">조회</span>
+                  <span>&gt;</span>
+                  <span style="background:#dcfce7;border:1px solid #86efac;color:#166534;padding:1px 7px;border-radius:6px;font-weight:800;">엑셀다운로드</span>
+                </div>
+                <div style="font-size: 11.5px; color: #3b82f6; margin-top: 5px;">
+                  ※ <strong>인정내역 포함 체크</strong> 후 조회한 뒤, 다시 <strong>셀병합 체크 해제</strong> 후 조회하여 엑셀(.xlsx)을 다운로드해야 일자·교시·사유가 누락 없이 반영됩니다. (여러 달 파일 동시 업로드 가능)
+                </div>
+              </div>
+
               <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; background: #f8fafc; padding: 12px; border-radius: 10px; border: 1px solid #e2e8f0;">
                 <div>
                   <label class="modal-label">대상 학급:</label>
@@ -502,35 +575,51 @@
                     <option value="ALL">전체 월 일괄 반영</option>
                   </select>
                 </div>
-                <div style="flex: 1; min-width: 220px;">
-                  <label class="modal-label">CSV 파일 선택 (여러 달 동시 선택 가능):</label>
-                  <input type="file" id="csvUploadFileInput" accept=".csv" multiple class="styled-input" style="padding: 5px 8px; background: #fff;" />
+                <div style="flex: 1; min-width: 260px;">
+                  <label class="modal-label">xlsx 파일 드래그 &amp; 드롭 (여러 달 동시 가능):</label>
+                  <div
+                    id="csvUploadDropZone"
+                    style="border: 2px dashed #94a3b8; border-radius: 10px; padding: 12px 14px; background: #ffffff; text-align: center; cursor: pointer; transition: all 0.15s ease;"
+                  >
+                    <div style="font-size: 12.5px; font-weight: 700; color: #0f766e;">📥 출결 xlsx 파일을 여기에 끌어다 놓으세요</div>
+                    <div id="csvDropFileNames" style="font-size: 11px; color: #64748b; margin-top: 3px;">여러 달의 .xlsx (또는 .xls/.csv) 파일을 한 번에 드롭하거나 클릭해 선택할 수 있습니다.</div>
+                    <input type="file" id="csvUploadFileInput" accept=".xlsx,.xls,.csv" multiple style="display: none;" />
+                  </div>
+                </div>
+                <div style="width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 4px; border-top: 1px dashed #cbd5e1;">
+                  <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #334155; cursor: pointer;">
+                    <input type="checkbox" id="csvSyncDeleteCheckbox" checked />
+                    <span>업로드 월 기존 기록 중 새 파일에 없는 내역 자동 삭제 (수정된 월별 파일 재업로드 시 오입력 건 정리)</span>
+                  </label>
                 </div>
               </div>
               <div id="csvPreviewSummary" style="font-size: 12px; color: #475569; font-weight: 600;">
-                CSV 파일을 선택하면 출석인정 4종(생리·체험·전염병·경조사) 자동 분류 결과를 미리 볼 수 있습니다.
+                xlsx 파일을 선택하면 출석인정 5종(생리·체험·공결·전염병·경조사) 자동 분류 결과를 미리 볼 수 있습니다.
               </div>
-              <div style="max-height: 320px; overflow: auto; border: 1px solid #e2e8f0; border-radius: 8px;">
+              <div style="max-height: 300px; overflow: auto; border: 1px solid #e2e8f0; border-radius: 8px;">
                 <table class="roster-table" style="width: 100%; font-size: 11.5px;">
                   <thead>
                     <tr style="background: #f1f5f9;">
                       <th style="padding: 6px;">일자</th>
                       <th style="padding: 6px;">학생</th>
-                      <th style="padding: 6px;">CSV 구분</th>
+                      <th style="padding: 6px;">원본 구분</th>
                       <th style="padding: 6px;">시스템 분류(수정 가능)</th>
                       <th style="padding: 6px;">교시</th>
                       <th style="padding: 6px;">사유</th>
                     </tr>
                   </thead>
                   <tbody id="csvPreviewBody">
-                    <tr><td colspan="6" style="padding: 20px; text-align: center; color: #94a3b8;">업로드할 CSV 파일을 선택해 주세요.</td></tr>
+                    <tr><td colspan="6" style="padding: 20px; text-align: center; color: #94a3b8;">업로드할 출결 xlsx 파일을 선택해 주세요.</td></tr>
                   </tbody>
                 </table>
               </div>
             </div>
-            <div class="modal-footer">
-              <button type="button" class="btn btn-secondary" id="cancelCsvModalBtn">닫기</button>
-              <button type="button" class="btn btn-primary" id="applyCsvUploadBtn" disabled>출석부에 일괄 반영</button>
+            <div class="modal-footer" style="justify-content: space-between; align-items: center; gap: 10px;">
+              <div id="csvUploadSaveStatus" style="font-size: 12px; font-weight: 700; display: none;"></div>
+              <div style="display: flex; gap: 8px; margin-left: auto;">
+                <button type="button" class="btn btn-secondary" id="cancelCsvModalBtn">닫기</button>
+                <button type="button" class="btn btn-primary" id="applyCsvUploadBtn" disabled>출석부에 일괄 반영</button>
+              </div>
             </div>
           </div>
         </div>
@@ -543,6 +632,7 @@
           <div class="context-menu-item" data-status="병"><span class="status-indicator status-byeong-indicator">병</span> 질병 (병결·병지각)</div>
           <div class="context-menu-item" data-status="인(생리)"><span class="status-indicator status-in-indicator">인</span> 인정(생리통)</div>
           <div class="context-menu-item" data-status="인(체험)"><span class="status-indicator status-in-indicator">인</span> 인정(교외체험학습)</div>
+          <div class="context-menu-item" data-status="인(공결)"><span class="status-indicator status-in-indicator">인</span> 인정(공결·위탁 등)</div>
           <div class="context-menu-item" data-status="인(경조사)"><span class="status-indicator status-in-indicator">인</span> 인정(경조사)</div>
           <div class="context-menu-item" data-status="인(전염병)"><span class="status-indicator status-in-indicator">인</span> 인정(법정 전염병)</div>
           <div class="context-menu-item" data-status="미"><span class="status-indicator status-mi-indicator">미</span> 미인정 (무단)</div>
@@ -675,7 +765,7 @@
         <!-- Loading Overlay -->
         <div class="loading-overlay" id="loadingOverlay" style="display: none;">
           <div class="spinner"></div>
-          <div class="loading-text">구글 시트 데이터를 동기화하고 출석부를 생성하고 있습니다...</div>
+          <div class="loading-text">이번 주 출석부 및 출결 데이터를 불러오고 있습니다...</div>
         </div>
       </div>
     </div>
@@ -683,7 +773,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { schoolName, fetchSchoolName } from '../utils/schoolConfig'
@@ -706,6 +796,8 @@ const viewLabelMap = {
   homeroom: '원적학급 주간 출석부 데이터를 불러오는 중입니다...',
   moving: '선택과목 교실별 출석부를 불러오는 중입니다...',
   today: '오늘의 실시간 출결 현황을 집계하는 중입니다...',
+  stats: '교외체험학습 통계 데이터를 집계하는 중입니다...',
+  unexcused: '미인정 결석 및 유급 기준 현황을 집계하는 중입니다...',
   absence: '결석계 접수 대장 데이터를 조회하는 중입니다...',
   lunch: '급식 식단표 데이터를 불러오는 중입니다...',
   finder: '학생 시간표 검색 인덱스를 구성하는 중입니다...'
@@ -725,7 +817,12 @@ const serviceMenus = [
   { key: 'finder', id: 'navFinderBtn', label: '학생 검색', sub: '', icon: '🔍', desc: '학생 선택과목 반 및 시간표 빠른 검색' },
 ]
 
-const allMenus = [...rollbookMenus, ...serviceMenus]
+const statsMenus = [
+  { key: 'stats', id: 'navStatsBtn', label: '교외체험학습 현황', sub: '통계', highlight: false, icon: '🎒', desc: '학년·학급·기간별 학교장허가 교외체험학습 일수 및 초과 현황 조회' },
+  { key: 'unexcused', id: 'navUnexcusedBtn', label: '미인정 결석 조회', sub: '유급관리', highlight: false, icon: '🚨', desc: '학사일정(수업일수 1/3) 기준 미인정 결석 누적 일수 및 유급 임박 학생 조회' },
+]
+
+const allMenus = [...rollbookMenus, ...serviceMenus, ...statsMenus]
 
 const currentViewInfo = computed(() => {
   return allMenus.find(m => m.key === activeView.value) || rollbookMenus[0]

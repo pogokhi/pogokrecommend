@@ -29,7 +29,14 @@ export const AcademicConfig = {
   // 급식 미운영 키워드 (fullDayEvent에 포함 시 급식 제외)
   noLunchKeywords: ['추석', '공휴일', '한글날', '수능', '휴업', '성탄절', '신정', '대체공휴일', '정기시험'],
   // 급식 운영 행사 (fullDayEvent이지만 급식 운영 — 여기 포함되면 급식 카운트)
-  lunchServedKeywords: ['전국연합', '앨범촬영', '가온제']
+  lunchServedKeywords: ['전국연합', '앨범촬영', '가온제'],
+  // 비등교 공휴일·휴업일 키워드 (교과수업만 없는 행사일인 전국연합·앨범촬영·가온제·정기시험 등과 구분)
+  nonSchoolHolidayKeywords: [
+    '공휴일', '대체공휴일', '임시공휴일', '임시휴일', '개교기념',
+    '휴업', '재량휴업', '방학', '추석', '설날', '신정', '삼일절', '3·1절', '3.1절',
+    '어린이날', '석가탄신', '부처님오신날', '현충일', '광복절', '개천절', '한글날',
+    '성탄절', '크리스마스', '선거', '수능', '휴일'
+  ]
 };
 
 export const STANDARD_ATTENDANCE_REASONS = [
@@ -92,12 +99,19 @@ export const RollbookModel = {
 
       const ban = (row[0] || '').trim();
       const num = (row[1] || '').trim();
-      const name = (row[2] || '').trim();
+      const rawName = (row[2] || '').trim();
       const gender = (row[3] || '').trim();
-      if (!ban || !name) continue;
+      const enrollmentChangeDate = this.parseCsvDateString(row[4]);
 
       // Col 15 is Column P ('비고')
       const pRemark = (row[15] || '').trim();
+      const hasWithdrawalRemark = /자퇴|전출|유예/.test(pRemark);
+
+      if (!ban || (!rawName && !num)) continue;
+      if (!rawName && !hasWithdrawalRemark && !enrollmentChangeDate) continue;
+
+      const isPlaceholderName = !rawName;
+      const name = rawName || (pRemark ? `(${pRemark})` : '(학적변동)');
 
       // Weekly recurring attendance (Cols 16 to 30)
       const weeklyAtt = {
@@ -143,8 +157,10 @@ export const RollbookModel = {
         ban: parseInt(ban, 10),
         num: parseInt(num, 10),
         name,
+        isPlaceholderName,
         gender,
         pRemark,
+        enrollmentChangeDate,
         studentId,
         weeklyAtt,
         timetable
@@ -168,56 +184,521 @@ export const RollbookModel = {
   },
 
   /**
-   * Parse '행사및휴일' sheet CSV
+   * 학년별 행사/휴일 버킷 조회 (없으면 루트 holidaysMap 반환)
    */
-  parseHolidaysData(csvRows) {
-    const fullDayEvents = {};   // 'YYYY-MM-DD' -> event name (e.g. '추석연휴')
-    const periodOverrides = {}; // 'YYYY-MM-DD.N교시' -> { type: 'cancelled'|'swap'|'activity', value: '...' }
+  _getGradeCalendarBucket(holidaysMap, grade = null) {
+    if (!holidaysMap) return null;
+    const gStr = grade ? String(grade).trim() : '';
+    return (gStr && holidaysMap.byGrade && holidaysMap.byGrade[gStr]) ? holidaysMap.byGrade[gStr] : holidaysMap;
+  },
+
+  /**
+   * '행사및휴일' 중 실제 비등교 공휴일·휴업일 여부 판정
+   * - 휴일 컬럼 분리 시트(hasExplicitHolidayCol): nonSchoolHolidays[dateStr] 존재 여부로 정확 판정
+   * - 구형 2컬럼 시트 호환: fullDayEvents 키워드 기반 판정
+   * - grade 지정 시 byGrade[grade] 우선 참조
+   */
+  isNonSchoolHoliday(holidaysMap, dateStr, grade = null) {
+    if (!holidaysMap || !dateStr) return false;
+    const bucket = this._getGradeCalendarBucket(holidaysMap, grade);
+    if (holidaysMap.hasExplicitHolidayCol) {
+      return Boolean(bucket.nonSchoolHolidays && String(bucket.nonSchoolHolidays[dateStr] || '').trim());
+    }
+    if (bucket.nonSchoolHolidays && String(bucket.nonSchoolHolidays[dateStr] || '').trim()) {
+      return true;
+    }
+    const ev = bucket.fullDayEvents ? String(bucket.fullDayEvents[dateStr] || '').trim() : '';
+    if (!ev) return false;
+    const norm = ev.replace(/\s+/g, '');
+    return AcademicConfig.nonSchoolHolidayKeywords.some(kw => norm.includes(kw));
+  },
+
+  /**
+   * 창체 영역명('자율'|'동아리'|'봉사'|'진로' 등)을 1글자 약어('자'|'동'|'봉'|'진')로 변환
+   */
+  getChangcheShortMark(text) {
+    const clean = String(text || '').replace(/\s+/g, '').trim();
+    if (!clean) return '';
+    if (/자율|자치/.test(clean)) return '자';
+    if (/동아리/.test(clean)) return '동';
+    if (/봉사/.test(clean)) return '봉';
+    if (/진로/.test(clean)) return '진';
+    return '';
+  },
+
+  /**
+   * 특정 날짜·교시의 행사/휴일/수업없음(X)/창체 규칙 조회
+   */
+  getPeriodClassRule(holidaysMap, dateStr, periodOrSession, grade = null) {
+    const isHoliday = this.isNonSchoolHoliday(holidaysMap, dateStr, grade);
+    const bucket = this._getGradeCalendarBucket(holidaysMap, grade);
+    const fdRule = (bucket?.fullDayClassRules && dateStr) ? (bucket.fullDayClassRules[dateStr] || null) : null;
+    const pNum = typeof periodOrSession === 'number'
+      ? periodOrSession
+      : (/^[1-7]$/.test(String(periodOrSession || '').trim()) ? parseInt(periodOrSession, 10) : null);
+    const pOverride = (pNum && bucket?.periodOverrides && dateStr)
+      ? (bucket.periodOverrides[`${dateStr}.${pNum}교시`] || null)
+      : null;
+
+    const isCancelled = isHoliday || !!(pNum && (
+      (pOverride && pOverride.type === 'cancelled') ||
+      (!pOverride && fdRule && fdRule.mode === 'cancelled')
+    ));
+
+    const cancelLabel = isHoliday
+      ? ((bucket?.nonSchoolHolidays?.[dateStr]) || (bucket?.fullDayEvents?.[dateStr]) || '휴일')
+      : (isCancelled ? (pOverride?.eventName || pOverride?.value || fdRule?.eventName || fdRule?.value || '수업 없음') : '');
+
+    const changcheCategory = isCancelled
+      ? ''
+      : ((pOverride ? pOverride.changcheCategory : fdRule?.changcheCategory) || '');
+
+    return {
+      isHoliday,
+      isCancelled,
+      cancelLabel,
+      pNum,
+      pOverride,
+      fdRule,
+      changcheCategory,
+      changcheMark: this.getChangcheShortMark(changcheCategory)
+    };
+  },
+
+  /**
+   * 특정 날짜·교시가 공휴일/휴업일 또는 F열 X(수업 없음)인지 판정
+   */
+  isPeriodCancelled(holidaysMap, dateStr, periodOrSession, grade = null) {
+    return this.getPeriodClassRule(holidaysMap, dateStr, periodOrSession, grade).isCancelled;
+  },
+
+  /**
+   * C열 학년 문자열 파싱 ('', '전체', '전학년', '3', '1,2', '1·2', '1~3' 등)
+   */
+  _parseHolidayGrades(rawGrade) {
+    const s = String(rawGrade || '').replace(/\s+/g, '').trim();
+    if (!s || /^(전체|전학년|모두|all)$/i.test(s)) return ['1', '2', '3'];
+    const grades = new Set();
+    const rangeMatch = s.match(/^([1-3])(?:학년)?[~-]([1-3])(?:학년)?$/);
+    if (rangeMatch) {
+      const lo = Math.min(Number(rangeMatch[1]), Number(rangeMatch[2]));
+      const hi = Math.max(Number(rangeMatch[1]), Number(rangeMatch[2]));
+      for (let g = lo; g <= hi; g++) grades.add(String(g));
+    } else {
+      const matches = s.match(/[1-3]/g);
+      if (matches) matches.forEach(g => grades.add(g));
+    }
+    return grades.size > 0 ? Array.from(grades) : ['1', '2', '3'];
+  },
+
+  /**
+   * 날짜 문자열 정규화 (Google gviz Date(y,m,d) 및 YYYY.M.D / YYYY-MM-DD 지원)
+   */
+  _normalizeHolidayDateStr(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    // Google Visualization API date cell: Date(2026,9,20) -> month is 0-indexed!
+    const gvizMatch = s.match(/^Date\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})/i);
+    if (gvizMatch) {
+      const y = gvizMatch[1];
+      const m = String(parseInt(gvizMatch[2], 10) + 1).padStart(2, '0');
+      const d = String(parseInt(gvizMatch[3], 10)).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+    const dateMatch = s.match(/^(\d{4})\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{1,2})\.?$/);
+    if (dateMatch) {
+      return `${dateMatch[1]}-${dateMatch[2].padStart(2, '0')}-${dateMatch[3].padStart(2, '0')}`;
+    }
+    return '';
+  },
+
+  /**
+   * B열 교시 문자열 파싱 ('', '1', '1교시', '1~4', '5-7교시', '1,2' 등)
+   */
+  _parseHolidayPeriods(raw) {
+    const s = String(raw || '').replace(/\s+/g, '').trim();
+    if (!s || s === '종일' || s === '전일') return null;
+
+    const periods = [];
+    const tokens = s.split(',').filter(Boolean);
+    for (const tok of tokens) {
+      const rangeMatch = tok.match(/^(\d)(?:교시)?[~-](\d)(?:교시)?$/);
+      if (rangeMatch) {
+        const start = parseInt(rangeMatch[1], 10);
+        const end = parseInt(rangeMatch[2], 10);
+        const lo = Math.min(start, end);
+        const hi = Math.max(start, end);
+        for (let p = lo; p <= hi; p++) {
+          if (p >= 1 && p <= 7 && !periods.includes(p)) periods.push(p);
+        }
+        continue;
+      }
+      const singleMatch = tok.match(/^(\d)(?:교시)?$/);
+      if (singleMatch) {
+        const p = parseInt(singleMatch[1], 10);
+        if (p >= 1 && p <= 7 && !periods.includes(p)) periods.push(p);
+      }
+    }
+    return periods.length > 0 ? periods : null;
+  },
+
+  /**
+   * Parse '행사및휴일' sheet CSV
+   * - 8컬럼(표준): A(날짜) | B(요일) | C(학년) | D(교시) | E(행사) | F(창체/변경수업) | G(휴일) | H(급식)
+   * - 7컬럼(학년 없음): A(날짜) | B(요일) | C(교시) | D(행사) | E(창체/변경수업) | F(휴일) | G(급식)
+   * - 6컬럼(요일·학년 없음): A(날짜) | B(교시) | C(행사) | D(창체/변경수업) | E(휴일) | F(급식)
+   * - 구형 2컬럼 호환: A(날짜 또는 날짜.N교시) | B(행사/휴일 또는 금1/자율)
+   */
+  parseHolidaysData(csvRows, targetGrade = '3') {
+    const activeGrade = ['1', '2', '3'].includes(String(targetGrade || '')) ? String(targetGrade) : '3';
+    const createEmptyBucket = () => ({
+      fullDayEvents: {},      // 'YYYY-MM-DD' -> 표시용 명칭(휴일 또는 종일 행사명)
+      schoolEvents: {},       // 'YYYY-MM-DD' -> 종일 행사명 (등교일)
+      nonSchoolHolidays: {},  // 'YYYY-MM-DD' -> 휴일명 (비등교 휴업일·공휴일)
+      fullDayClassRules: {},  // 'YYYY-MM-DD' -> { mode: 'normal'|'cancelled'|'swap_day'|'activity', value, eventName, changcheCategory }
+      lunchOverrides: {},     // 'YYYY-MM-DD' -> boolean (급식 O/X 명시 시)
+      periodOverrides: {}     // 'YYYY-MM-DD.N교시' -> { type: 'cancelled'|'swap'|'activity'|'normal', value, eventName, changcheCategory }
+    });
+
+    const byGrade = {
+      '1': createEmptyBucket(),
+      '2': createEmptyBucket(),
+      '3': createEmptyBucket()
+    };
 
     if (!csvRows || csvRows.length < 2) {
-      return { fullDayEvents, periodOverrides };
+      return {
+        ...createEmptyBucket(),
+        targetGrade: activeGrade,
+        byGrade,
+        hasExplicitHolidayCol: false
+      };
     }
 
-    // Row 1 onwards (skip header row 0)
+    const headerCells = (csvRows[0] || []).map(h => String(h || '').replace(/\s+/g, '').trim());
+    const hasDayOfWeekHeader = !!(headerCells[1] && headerCells[1].includes('요일'));
+    const hasGradeHeader = headerCells.some((h, idx) => idx >= 1 && idx <= 3 && (h === '학년' || h.includes('대상학년') || h.includes('학년')));
+    const hasHeaderPeriodCol = headerCells.some((h, idx) => idx >= 1 && idx <= 3 && (h === '교시' || h.startsWith('교시') || h.includes('대상교시')));
+    const hasPlacementHeader = headerCells.some((h, idx) => idx >= 3 && (h.includes('원적') || h.includes('선택') || h.includes('구분') || h.includes('수업방식') || h.includes('운영방식') || h.includes('학급구분')));
+    const hasMultiColHeader = hasDayOfWeekHeader
+      || hasGradeHeader
+      || hasHeaderPeriodCol
+      || hasPlacementHeader
+      || headerCells.some((h, idx) => idx >= 2 && (h.includes('교시') || h.includes('행사') || h.includes('창체') || h.includes('수업') || h.includes('휴일') || h.includes('급식')));
+
+    let hasMultiColData = false;
+    let hasDayOfWeekData = false;
+    let hasGradeData = false;
+    let hasPlacementData = false;
+    for (let r = 1; r < csvRows.length; r++) {
+      const row = csvRows[r] || [];
+      if (row.slice(2).some(cell => String(cell || '').trim() !== '')) {
+        hasMultiColData = true;
+      }
+      if (row.slice(7).some(cell => String(cell || '').trim() !== '')) {
+        hasGradeData = true;
+      }
+      if (row.slice(8).some(cell => String(cell || '').trim() !== '')) {
+        hasPlacementData = true;
+      }
+      const colB = String(row[1] || '').trim();
+      if (colB && /^[일월화수목금토](?:요일)?$/.test(colB) && this._normalizeHolidayDateStr(row[0])) {
+        hasDayOfWeekData = true;
+        hasMultiColData = true;
+      }
+      if (colB && (/^(\d)(?:교시)?(?:[~-](\d)(?:교시)?)?$/.test(colB) || colB === '종일' || colB === '전일')) {
+        if (this._normalizeHolidayDateStr(row[0])) {
+          hasMultiColData = true;
+        }
+      }
+      const colC = String(row[2] || '').replace(/\s+/g, '').trim();
+      if (colC && (/^(?:전학년|전체|[1-3](?:[,·/][1-3])+|[1-3]학년|[1-3][~-][1-3])$/.test(colC)) && this._normalizeHolidayDateStr(row[0])) {
+        hasGradeData = true;
+      }
+      if (row.some((cell, idx) => idx >= 4 && /^(?:원적|원적학급|담임|담임반|선택|선택학급|선택과목)$/.test(String(cell || '').replace(/\s+/g, '').trim()))) {
+        hasPlacementData = true;
+      }
+    }
+
+    const isMultiCol = hasMultiColHeader || hasMultiColData;
+    const isCancelledMark = (v) => /^(없음|수업없음|휴강|단축|X|×|✕|✖|Ｘ)$/i.test(String(v || '').replace(/\s+/g, '').trim());
+
+    if (!isMultiCol) {
+      // 구형 2컬럼 포맷 호환 처리
+      const legacyBucket = createEmptyBucket();
+      for (let r = 1; r < csvRows.length; r++) {
+        const row = csvRows[r];
+        if (!row || row.length < 1) continue;
+
+        const a = String(row[0] || '').trim();
+        const b = String(row[1] || '').trim();
+        if (!a) continue;
+
+        const periodMatch = a.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})\.(\d)교시$/);
+        if (periodMatch) {
+          const dateKey = `${periodMatch[1]}-${periodMatch[2].padStart(2, '0')}-${periodMatch[3].padStart(2, '0')}`;
+          const periodNum = parseInt(periodMatch[4], 10);
+          const key = `${dateKey}.${periodNum}교시`;
+
+          if (!b || isCancelledMark(b)) {
+            legacyBucket.periodOverrides[key] = { type: 'cancelled', value: '수업 없음', eventName: '' };
+          } else if (/^[월화수목금][1-7]$/.test(b)) {
+            legacyBucket.periodOverrides[key] = { type: 'swap', value: b, eventName: '' };
+          } else {
+            legacyBucket.periodOverrides[key] = { type: 'activity', value: b, eventName: b };
+          }
+          continue;
+        }
+
+        const dateKey = this._normalizeHolidayDateStr(a);
+        if (dateKey && b) {
+          legacyBucket.fullDayEvents[dateKey] = b;
+          const norm = b.replace(/\s+/g, '');
+          if (AcademicConfig.nonSchoolHolidayKeywords.some(kw => norm.includes(kw))) {
+            legacyBucket.nonSchoolHolidays[dateKey] = b;
+          } else {
+            legacyBucket.schoolEvents[dateKey] = b;
+          }
+        }
+      }
+
+      ['1', '2', '3'].forEach(g => {
+        byGrade[g] = {
+          fullDayEvents: { ...legacyBucket.fullDayEvents },
+          schoolEvents: { ...legacyBucket.schoolEvents },
+          nonSchoolHolidays: { ...legacyBucket.nonSchoolHolidays },
+          fullDayClassRules: { ...legacyBucket.fullDayClassRules },
+          lunchOverrides: { ...legacyBucket.lunchOverrides },
+          periodOverrides: { ...legacyBucket.periodOverrides }
+        };
+      });
+
+      return {
+        ...legacyBucket,
+        targetGrade: activeGrade,
+        byGrade,
+        hasExplicitHolidayCol: false
+      };
+    }
+
+    // 신형 다중컬럼 인덱스 매핑
+    // - 9컬럼(요일+학년+원적/선택): A(날짜=0), B(요일=1), C(학년=2), D(교시=3), E(행사=4), F(창체/변경수업=5), G(원적/선택=6), H(휴일=7), I(급식=8)
+    // - 8컬럼(요일+학년):           A(날짜=0), B(요일=1), C(학년=2), D(교시=3), E(행사=4), F(창체/변경수업=5), G(휴일=6), H(급식=7)
+    // - 7컬럼(요일만):              A(날짜=0), B(요일=1), C(교시=2), D(행사=3), E(창체/변경수업=4), F(휴일=5), G(급식=6)
+    // - 6컬럼(요일·학년X):          A(날짜=0), B(교시=1), C(행사=2), D(창체/변경수업=3), E(휴일=4), F(급식=5)
+    const dowOffset = (hasDayOfWeekHeader || hasDayOfWeekData) ? 1 : 0;
+    const hasGradeCol = hasGradeHeader || hasGradeData;
+    const gradeOffset = hasGradeCol ? 1 : 0;
+    const baseOffset = dowOffset + gradeOffset;
+    const hasPlacementCol = hasPlacementHeader || hasPlacementData;
+    const placementOffset = hasPlacementCol ? 1 : 0;
+
+    let dateIdx = 0;
+    let gradeIdx = hasGradeCol ? (1 + dowOffset) : -1;
+    let periodIdx = 1 + baseOffset;
+    let eventIdx = 2 + baseOffset;
+    let classOverrideIdx = 3 + baseOffset;
+    let classTypeIdx = hasPlacementCol ? (4 + baseOffset) : -1;
+    let holidayIdx = 4 + baseOffset + placementOffset;
+    let lunchIdx = 5 + baseOffset + placementOffset;
+
+    if (hasMultiColHeader) {
+      const findCol = (pred, fallback) => {
+        const idx = headerCells.findIndex(pred);
+        return idx !== -1 ? idx : fallback;
+      };
+      dateIdx = findCol(h => h.includes('날짜') || h.includes('일자'), 0);
+      if (hasGradeHeader) {
+        gradeIdx = findCol(h => h === '학년' || h.includes('대상학년') || h.includes('학년'), 1 + dowOffset);
+      }
+      periodIdx = findCol(h => h === '교시' || h.startsWith('교시') || h.includes('대상교시'), 1 + baseOffset);
+      eventIdx = findCol(h => h === '행사' || h === '행사명' || (h.includes('행사') && !h.includes('수업') && !h.includes('교시')), 2 + baseOffset);
+      classOverrideIdx = findCol(h => h.includes('창체') || h.includes('수업') || h.includes('운영교시'), 3 + baseOffset);
+      if (hasPlacementHeader) {
+        classTypeIdx = findCol(h => h.includes('원적') || h.includes('선택') || h.includes('구분') || h.includes('수업방식') || h.includes('운영방식') || h.includes('학급구분'), 4 + baseOffset);
+      }
+      holidayIdx = findCol(h => h.includes('휴일') || h.includes('휴업'), 4 + baseOffset + placementOffset);
+      lunchIdx = findCol(h => h.includes('급식'), 5 + baseOffset + placementOffset);
+    }
+
+    const normalizeChangche = (val) => {
+      const clean = String(val || '').replace(/\s+/g, '').trim();
+      if (!clean) return '';
+      if (/^(?:창체)?\(?(?:자율|자율활동|자치|자치활동|자율·자치)\)?$/.test(clean)) return '자율';
+      if (/^(?:창체)?\(?(?:동아리|동아리활동)\)?$/.test(clean)) return '동아리';
+      if (/^(?:창체)?\(?(?:봉사|봉사활동)\)?$/.test(clean)) return '봉사';
+      if (/^(?:창체)?\(?(?:진로|진로활동)\)?$/.test(clean)) return '진로';
+      return '';
+    };
+
+    const isHomeroomPlacement = (val) => /^(?:원적|원적학급|담임|담임반)$/.test(String(val || '').replace(/\s+/g, '').trim());
+    const isMovingPlacement = (val) => /^(?:선택|선택학급|선택과목|이동)$/.test(String(val || '').replace(/\s+/g, '').trim());
+    const isExamMark = (val) => /^(?:시험|정기시험|지필|지필평가|지필고사|중간고사|기말고사|모의고사|학력평가|평가)$/.test(String(val || '').replace(/\s+/g, '').trim());
+
+    const applyPeriodOverride = (bucket, dateKey, pNum, eventVal, classVal, placementVal = '') => {
+      const key = `${dateKey}.${pNum}교시`;
+      const dClean = String(classVal || '').replace(/\s+/g, '').trim();
+      const evClean = String(eventVal || '').trim();
+      const fChangche = normalizeChangche(dClean);
+      const changcheCategory = fChangche || normalizeChangche(evClean);
+      const isExam = isExamMark(dClean);
+      const isDefaultHomeroomChangche = !!(fChangche && !isMovingPlacement(placementVal));
+
+      if (isCancelledMark(dClean)) {
+        bucket.periodOverrides[key] = { type: 'cancelled', value: evClean || '수업 없음', eventName: evClean, changcheCategory: '', isExam: false };
+      } else if (isHomeroomPlacement(placementVal) || isDefaultHomeroomChangche) {
+        const isSwapSlot = /^[월화수목금][1-7]$/.test(dClean);
+        bucket.periodOverrides[key] = {
+          type: 'homeroom',
+          value: isSwapSlot ? dClean : (isExam ? dClean : (changcheCategory || dClean || evClean || '원적학급 수업')),
+          eventName: evClean,
+          changcheCategory,
+          isExam,
+          scheduleKey: isSwapSlot ? dClean : '',
+          isSwap: isSwapSlot
+        };
+      } else if (isExam) {
+        bucket.periodOverrides[key] = {
+          type: 'exam',
+          value: dClean || '시험',
+          eventName: evClean,
+          changcheCategory: '',
+          isExam: true
+        };
+      } else if (/^[월화수목금][1-7]$/.test(dClean)) {
+        bucket.periodOverrides[key] = { type: 'swap', value: dClean, eventName: evClean, changcheCategory: '' };
+      } else if (dClean === '정상' || dClean === '정상수업' || dClean === '이동수업' || dClean === '수업') {
+        bucket.periodOverrides[key] = { type: 'normal', value: '정상수업', eventName: evClean, changcheCategory: '' };
+      } else if (dClean) {
+        bucket.periodOverrides[key] = {
+          type: 'activity',
+          value: changcheCategory || dClean,
+          eventName: evClean || dClean,
+          changcheCategory
+        };
+      } else if (evClean) {
+        bucket.periodOverrides[key] = {
+          type: 'activity',
+          value: changcheCategory || evClean,
+          eventName: evClean,
+          changcheCategory
+        };
+      } else if (isMovingPlacement(placementVal)) {
+        bucket.periodOverrides[key] = { type: 'normal', value: '정상수업', eventName: '', changcheCategory: '' };
+      } else {
+        bucket.periodOverrides[key] = { type: 'cancelled', value: '수업 없음', eventName: '', changcheCategory: '' };
+      }
+    };
+
     for (let r = 1; r < csvRows.length; r++) {
       const row = csvRows[r];
       if (!row || row.length < 1) continue;
 
-      let a = (row[0] || '').trim();
-      let b = (row[1] || '').trim();
-      if (!a) continue;
+      const rawA = String(row[dateIdx] || '').trim();
+      if (!rawA) continue;
 
-      // Check if A ends with "교시" e.g. "2026.09.22.1교시" or "2026.09.24.6교시"
-      const periodMatch = a.match(/^(\d{4})[./-](\d{2})[./-](\d{2})\.(\d)교시$/);
-      if (periodMatch) {
-        const dateKey = `${periodMatch[1]}-${periodMatch[2]}-${periodMatch[3]}`;
-        const periodNum = parseInt(periodMatch[4], 10);
-        const key = `${dateKey}.${periodNum}교시`;
+      const rawGrade = gradeIdx >= 0 ? String(row[gradeIdx] || '').trim() : '';
+      const targetGrades = this._parseHolidayGrades(rawGrade);
 
-        if (!b) {
-          // Cancelled / shortened period
-          periodOverrides[key] = { type: 'cancelled', value: '수업 없음' };
-        } else if (/^[월화수목금][1-7]$/.test(b)) {
-          // Timetable swap (e.g. "금1", "화1")
-          periodOverrides[key] = { type: 'swap', value: b };
-        } else {
-          // Special activity (e.g. "봉사", "자율")
-          periodOverrides[key] = { type: 'activity', value: b };
-        }
+      // 혹시 신형 시트에 구형 'YYYY.MM.DD.N교시'가 섞여 있을 경우도 안전하게 처리
+      const legacyPMatch = rawA.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})\.(\d)교시$/);
+      if (legacyPMatch) {
+        const dk = `${legacyPMatch[1]}-${legacyPMatch[2].padStart(2, '0')}-${legacyPMatch[3].padStart(2, '0')}`;
+        const pNum = parseInt(legacyPMatch[4], 10);
+        const legPlacement = classTypeIdx >= 0 ? row[classTypeIdx] : '';
+        targetGrades.forEach(g => applyPeriodOverride(byGrade[g], dk, pNum, row[eventIdx], row[classOverrideIdx], legPlacement));
         continue;
       }
 
-      // Check if A is a full date e.g. "2026.09.24." or "2026-09-24"
-      const dateMatch = a.match(/^(\d{4})[./-](\d{2})[./-](\d{2})\.?$/);
-      if (dateMatch) {
-        const dateKey = `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}`;
-        if (b) {
-          fullDayEvents[dateKey] = b;
+      const dateKey = this._normalizeHolidayDateStr(rawA);
+      if (!dateKey) continue;
+
+      const bPeriod = String(row[periodIdx] || '').trim();
+      const cEvent = String(row[eventIdx] || '').trim();
+      const dClass = String(row[classOverrideIdx] || '').trim();
+      const gPlacement = classTypeIdx >= 0 ? String(row[classTypeIdx] || '').trim() : '';
+      const eHoliday = String(row[holidayIdx] || '').trim();
+      const fLunch = String(row[lunchIdx] || '').replace(/\s+/g, '').trim();
+
+      const periodsList = this._parseHolidayPeriods(bPeriod);
+
+      targetGrades.forEach(g => {
+        const bucket = byGrade[g];
+        if (!bucket) return;
+
+        // 급식 여부 명시 (동일 날짜 여러 교시 행 중 하나라도 X면 그날 급식 미운영 1회로 처리)
+        if (fLunch) {
+          if (/^(X|×|✕|✖|Ｘ|N|NO|0|미운영|없음|급식없음)$/i.test(fLunch)) {
+            bucket.lunchOverrides[dateKey] = false;
+          } else if (/^(O|○|Y|YES|1|운영|급식)$/i.test(fLunch) && bucket.lunchOverrides[dateKey] !== false) {
+            bucket.lunchOverrides[dateKey] = true;
+          }
         }
-      }
+
+        // 휴일(비등교 공휴일·휴업일)
+        if (eHoliday) {
+          bucket.nonSchoolHolidays[dateKey] = eHoliday;
+          bucket.fullDayEvents[dateKey] = eHoliday;
+        }
+
+        if (periodsList && periodsList.length > 0) {
+          // 교시 지정 행: 해당 교시들만 periodOverrides 등록
+          for (const pNum of periodsList) {
+            applyPeriodOverride(bucket, dateKey, pNum, cEvent, dClass, gPlacement);
+          }
+        } else {
+          // 교시 비어있음 -> 종일 행사 또는 종일 규칙
+          if (cEvent) {
+            bucket.schoolEvents[dateKey] = cEvent;
+            if (!bucket.fullDayEvents[dateKey]) {
+              bucket.fullDayEvents[dateKey] = cEvent;
+            }
+          }
+
+          const dClean = dClass.replace(/\s+/g, '');
+          const fullDayFChangche = normalizeChangche(dClean);
+          const fullDayChangche = fullDayFChangche || normalizeChangche(cEvent);
+          const isFullDayExam = isExamMark(dClean);
+          const isDefaultFullDayHomeroomChangche = !!(fullDayFChangche && !isMovingPlacement(gPlacement));
+          if (isCancelledMark(dClean)) {
+            bucket.fullDayClassRules[dateKey] = { mode: 'cancelled', value: cEvent || '수업 없음', eventName: cEvent, changcheCategory: '', isExam: false };
+          } else if (isHomeroomPlacement(gPlacement) || isDefaultFullDayHomeroomChangche) {
+            const swapDayMatch = dClean.match(/^([월화수목금])(?:요일)?$/);
+            bucket.fullDayClassRules[dateKey] = {
+              mode: 'homeroom',
+              value: swapDayMatch ? `${swapDayMatch[1]}요일 시간표` : (isFullDayExam ? dClean : (fullDayChangche || dClass || cEvent || '원적학급 수업')),
+              eventName: cEvent,
+              changcheCategory: fullDayChangche,
+              isExam: isFullDayExam,
+              swapDay: swapDayMatch ? swapDayMatch[1] : '',
+              isSwap: !!swapDayMatch
+            };
+          } else if (isFullDayExam) {
+            bucket.fullDayClassRules[dateKey] = { mode: 'exam', value: dClean || '시험', eventName: cEvent, changcheCategory: '', isExam: true };
+          } else if (dClean === '정상' || dClean === '정상수업' || dClean === '전교시' || dClean === 'O' || dClean === 'o') {
+            bucket.fullDayClassRules[dateKey] = { mode: 'normal', value: dClass, eventName: cEvent, changcheCategory: '' };
+          } else if (/^([월화수목금])(?:요일)?$/.test(dClean)) {
+            bucket.fullDayClassRules[dateKey] = { mode: 'swap_day', value: dClean[0], eventName: cEvent, changcheCategory: '' };
+          } else if (/^[월화수목금][1-7]$/.test(dClean)) {
+            bucket.fullDayClassRules[dateKey] = { mode: 'activity', value: dClean, eventName: cEvent, changcheCategory: '' };
+          } else if (fullDayChangche && dClean) {
+            bucket.fullDayClassRules[dateKey] = { mode: 'activity', value: fullDayChangche, eventName: cEvent || dClass, changcheCategory: fullDayChangche };
+          } else if (dClean) {
+            bucket.fullDayClassRules[dateKey] = { mode: 'cancelled', value: dClass, eventName: cEvent || dClass, changcheCategory: fullDayChangche };
+          } else if (cEvent) {
+            // 종일 행사 + F(창체/변경수업) 빈칸 + G(원적/선택) 빈칸 또는 '선택' -> 행사는 표시하되 정상수업 배치!
+            bucket.fullDayClassRules[dateKey] = { mode: 'normal', value: '정상수업', eventName: cEvent, changcheCategory: '' };
+          }
+        }
+      });
     }
 
-    return { fullDayEvents, periodOverrides };
+    return {
+      ...byGrade[activeGrade],
+      targetGrade: activeGrade,
+      byGrade,
+      hasExplicitHolidayCol: true
+    };
   },
 
   /**
@@ -287,20 +768,80 @@ export const RollbookModel = {
   },
 
   /**
-   * 특정 학생·일자의 일일 사유 조회 (조례~종례 overridesMap 우선, 없으면 승인된 결석계 대장 사유)
+   * Parse Supabase rollbook_records rows into an override Map
    */
-  getDailyReason(studentId, dateStr, overridesMap, registryMap = null) {
+  parseSupabaseRecords(rows, targetMap = null) {
+    const overridesMap = targetMap instanceof Map ? targetMap : new Map();
+    if (!Array.isArray(rows) || rows.length === 0) return overridesMap;
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row) continue;
+
+      const date = String(row.record_date || '').trim();
+      const periodRaw = String(row.period || '').trim();
+      const ban = String(row.ban || '').trim();
+      const num = String(row.num || '').trim();
+      const studentId = String(row.student_id || '').trim();
+      const key = String(row.record_key || '').trim() || `${date}_${periodRaw}_${studentId || (ban + num.padStart(2, '0'))}`;
+      const status = String(row.status || '').trim();
+      const reason = String(row.reason || '').trim();
+      const docSubmitted = Boolean(row.doc_submitted);
+
+      if (key && (status || reason || docSubmitted)) {
+        overridesMap.set(key, {
+          key,
+          date,
+          period: parseInt(periodRaw, 10) || periodRaw,
+          studentId,
+          ban,
+          num,
+          name: String(row.name || '').trim(),
+          room: String(row.room || '').trim(),
+          status,
+          reason,
+          updatedAt: row.updated_at ? String(row.updated_at) : '',
+          docSubmitted
+        });
+      }
+    }
+
+    return overridesMap;
+  },
+
+  /**
+   * 특정 학생·일자의 일일 사유 조회 (조례~종례 overridesMap 우선, 없으면 승인된 결석계 대장 사유)
+   * - statusFilterFn 제공 시 해당 상태에 속한 교시의 사유만 우선 추출
+   */
+  getDailyReason(studentId, dateStr, overridesMap, registryMap = null, statusFilterFn = null) {
     if (!studentId || !dateStr) return '';
+    const periods = ['조', 1, 2, 3, 4, 5, 6, 7, '종'];
     if (overridesMap) {
-      const periods = ['조', 1, 2, 3, 4, 5, 6, 7, '종'];
-      for (const p of periods) {
-        const rec = overridesMap.get(`${dateStr}_${p}_${studentId}`);
-        if (rec && rec.reason && String(rec.reason).trim()) {
-          return String(rec.reason).trim();
+      if (typeof statusFilterFn === 'function') {
+        for (const p of periods) {
+          const rec = overridesMap.get(`${dateStr}_${p}_${studentId}`);
+          if (rec && statusFilterFn(rec.status) && rec.reason && String(rec.reason).trim()) {
+            return String(rec.reason).trim();
+          }
+        }
+      } else {
+        for (const p of periods) {
+          const rec = overridesMap.get(`${dateStr}_${p}_${studentId}`);
+          if (rec && rec.reason && String(rec.reason).trim()) {
+            return String(rec.reason).trim();
+          }
         }
       }
     }
     if (registryMap) {
+      if (typeof statusFilterFn === 'function' && registryMap instanceof Map) {
+        for (const p of periods) {
+          const regRec = registryMap.get(`${dateStr}_${p}_${studentId}`);
+          if (regRec && statusFilterFn(regRec.rawStatus) && regRec.record?.reason && String(regRec.record.reason).trim()) {
+            return String(regRec.record.reason).trim();
+          }
+        }
+      }
       const regKey = `${dateStr}_${studentId}`;
       const reg = registryMap.get ? registryMap.get(regKey) : registryMap[regKey];
       if (reg && reg.reason && String(reg.reason).trim()) {
@@ -311,13 +852,32 @@ export const RollbookModel = {
   },
 
   /**
-   * CSV 일자 문자열("2026.03.10.(화)" 또는 "2026-03-10")을 YYYY-MM-DD로 정규화
+   * CSV/XLSX 일자 문자열("2026.03.10.(화)", "2026-03-10", Date 객체, 엑셀 직렬번호)을 YYYY-MM-DD로 정규화
    */
   parseCsvDateString(rawDate) {
-    const s = String(rawDate || '').trim();
-    const m = s.match(/(\d{4})[-./](\d{1,2})[-./](\d{1,2})/);
-    if (!m) return '';
-    return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    if (rawDate instanceof Date && !isNaN(rawDate.getTime())) {
+      // SheetJS cellDates:true는 UTC 자정 또는 로컬 오프셋으로 파싱될 수 있으므로 가장 가까운 날짜 보정
+      const shifted = new Date(rawDate.getTime() + 12 * 3600000);
+      return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+    }
+    const s = String(rawDate ?? '').trim();
+    const numSerial = typeof rawDate === 'number' ? rawDate : (/^\d{5}$/.test(s) ? Number(s) : NaN);
+    if (!isNaN(numSerial) && numSerial > 20000 && numSerial < 90000) {
+      const utcMs = Math.round((numSerial - 25569) * 86400000);
+      const d = new Date(utcMs);
+      if (!isNaN(d.getTime())) {
+        return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      }
+    }
+    const m = s.match(/(\d{4})[-./\s]+(\d{1,2})[-./\s]+(\d{1,2})/);
+    if (m) {
+      return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    }
+    const usShort = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2})$/);
+    if (usShort) {
+      return `20${usShort[3]}-${usShort[1].padStart(2, '0')}-${usShort[2].padStart(2, '0')}`;
+    }
+    return '';
   },
 
   /**
@@ -343,35 +903,191 @@ export const RollbookModel = {
   },
 
   /**
-   * CSV 출결구분 + 사유(F열)를 시스템 표준 상태코드로 자동 분류
-   * - 출석인정(결석/지각/조퇴/결과): 생리통 / 교외체험학습 / 전염병 / 경조사 4종 구분
+   * 출석인정이 아닌 미인정 입시 준비·자격증 사유 판별 (키워드 내 띄어쓰기 무시)
+   * - 자격증 시험, 자격증, 대입준비, 입시준비, 실기준비, 면접준비 등 준비 행위는 '미'
+   * - 자격고사 응시는 교사가 '출석인정'으로 분류한 경우 '인(공결)', 출석인정이 아닌 경우 '미'
    */
-  classifyCsvAttendanceStatus(catText, reasonText) {
+  isUnapprovedPrepReason(reasonText, isApprovedCat = false) {
+    const r = String(reasonText || '').replace(/\s+/g, '').trim();
+    if (!r) return false;
+    if (/자격증시험|자격증|(?:대입|입시|실기|면접|논술|자격증|전형|시험).*?(?:준비|대비)/.test(r)) {
+      return true;
+    }
+    if (!isApprovedCat && /자격고사(?:응시)?/.test(r)) {
+      return true;
+    }
+    return false;
+  },
+
+  /**
+   * 특수교육대상 또는 순회학생 여부 판별 (P열 비고 기준)
+   */
+  isSpecialOrItinerantStudent(student) {
+    const pRemark = String(student?.pRemark || '');
+    return /특수|순회/.test(pRemark);
+  },
+
+  /**
+   * 출석인정 사유(CSV 사유/결석계 사유·세부유형)를 표준 상태코드로 분류 (띄어쓰기 무시)
+   * 1) 인정(공결 - 대학입시): 대입 면접 등 대학입시 공식 일정
+   * 2) 직업위탁·현장실습: 특수·순회학생은 '인(공결)', 일반학생은 대체적으로 '인(체험)'
+   * 3) 인정(공결 - 기타 유사사례): 취업, 자격고사 응시, 사회봉사, 특별교육, 공결, 대회, 병원 등
+   * 4) 인정(체험): 학교장허가, 교외체험학습, 현장체험학습, 교외체험, 체험학습, 대학 탐방 등
+   * 5) 미인정: 자격증 시험, 자격증, 대입/입시/실기/면접 준비 등
+   */
+  classifyApprovedReason(reasonText, subTypeText = '', fallbackStatus = '인(공결)', student = null) {
+    const combined = `${String(reasonText || '')} ${String(subTypeText || '')}`.replace(/\s+/g, '').trim();
+    if (!combined || combined === '-') return fallbackStatus;
+
+    // 5) 입시 준비·자격증 등 출석인정 불가 사유는 미인정('미') 처리
+    if (this.isUnapprovedPrepReason(combined, true)) return '미';
+
+    if (/생리|월경/.test(combined)) return '인(생리)';
+    if (/전염|감염|법정|독감|코로나|인플루엔자|수두|결핵|홍역|유행성/.test(combined)) return '인(전염병)';
+    if (/경조|장례|조부|조모|외조|부친|모친|조부모|결혼|상\(/.test(combined)) return '인(경조사)';
+
+    // 1) 대학입시 공식 일정(예: '대입 면접', '수시 논술' 등) -> '인(공결)'
+    const hasAdmTrack = /(?:대입|대학|수시|정시|입시)/.test(combined);
+    const hasAdmExam = /(?:실기고사|논술고사|면접고사|대학별고사|입학전형|적성고사|구술면접|실기|논술|면접|시험|전형)/.test(combined);
+    const hasParticipate = /(?:응시|참여|참석|참가)/.test(combined);
+    const hasSpecificUniv = /(?:[가-힣]{1,12}(?:대학교|여자대학교|교육대학교|과학기술원|여대|교대|과기대|폴리텍)|[가-힣]{2,10}대(?=(?:실기|논술|면접|입학|적성|구술|전형|시험|수시|정시|$|[^가-힣]))|KAIST|POSTECH|UNIST|DGIST|GIST|KENTECH|한예종|육사|해사|공사|국간사)/i.test(combined);
+    const hasUnivExamKeyword = /(?:실기고사|논술고사|면접고사|입학전형|적성고사|구술|실기|논술|면접|전형|시험)/.test(combined);
+
+    if (
+      (hasAdmTrack && hasAdmExam && hasParticipate) ||
+      (hasSpecificUniv && hasUnivExamKeyword) ||
+      (/(?:대입|수시|정시|입시)/.test(combined) && /(?:실기고사|논술고사|면접고사|대학별고사|입학전형|적성고사|구술|실기|논술|면접|전형)/.test(combined)) ||
+      /(?:실기고사|논술고사|면접고사|대학별고사|입학전형)/.test(combined) ||
+      /대학(?:실기|논술|면접)/.test(combined)
+    ) {
+      return '인(공결)';
+    }
+
+    // 2) 직업위탁·현장실습: 특수·순회학생은 '인(공결)', 일반학생은 '인(체험)'
+    const isVocationalOrField = /현장실습실시|현장실습참여|현장실습참가|산업체채용형현장실습|현장실습|직업위탁교육|직업위탁|고교위탁|위탁교육|직업교육|직업훈련|직업(?!체험)|일자리실습|일자리/.test(combined);
+    if (isVocationalOrField) {
+      return this.isSpecialOrItinerantStudent(student) ? '인(공결)' : '인(체험)';
+    }
+
+    // 3) 그 외 인정(공결) 유사 사례 -> '인(공결)'
+    if (/특수교육대상자|특수교육|취업희망기관면접참석|취업기관면접|취업교육|취업|자격고사응시|자격고사|사회봉사|특별교육|공결|대회|훈련|헌혈|예비군|병무|징병|병역|진료|병원|수련|선거|투표/.test(combined)) {
+      return '인(공결)';
+    }
+
+    // 4) 인정(체험) 키워드 및 단순 대학 탐방·체험 -> '인(체험)'
+    if (/학교장허가|교외체험학습|현장체험학습|교외체험|체험학습|교외|체험|가족|대학탐방|캠퍼스투어|탐방|견학|투어|답사|여행/.test(combined)) {
+      return '인(체험)';
+    }
+
+    if (/대입|수시|정시/.test(combined)) {
+      return '인(공결)';
+    }
+
+    return fallbackStatus;
+  },
+
+  /**
+   * 출결구분·사유 미입력 임시 상태 여부 판정 ('미(미입력)', '미입력')
+   * - 교시 칸에는 '미'로 표시하되, 각종 출결 통계(일별·월별·NEIS·미인정·현황판)에서는 제외
+   */
+  isPendingMissingAttendanceStatus(rawStatus) {
+    const s = String(rawStatus || '').replace(/\s+/g, '').trim();
+    return s === '미(미입력)' || s === '미입력';
+  },
+
+  /**
+   * 출결구분 문자열이 '출석인정'인지 판별 ('미인정'·'무단'은 제외)
+   */
+  isApprovedCsvCategory(catText) {
     const cat = String(catText || '').replace(/\s+/g, '').trim();
-    const reason = String(reasonText || '').replace(/\s+/g, '').trim();
+    return cat.includes('인정') && !cat.includes('미인정') && !cat.includes('무단');
+  },
+
+  /**
+   * CSV 출결구분 + 사유(F열)를 시스템 표준 상태코드로 자동 분류
+   * - 교사가 출결구분을 '출석인정'으로 기록한 경우에만 인정(체험)/인정(공결) 세부 분류 적용
+   * - 출결구분과 사유가 모두 공란인 경우 '미(미입력)'으로 분류 ('미' 표시, 통계 제외)
+   * - 출석인정이 아닌 자격증 시험·자격고사 응시·입시 준비 행위는 '미'(미인정)
+   */
+  classifyCsvAttendanceStatus(catText, reasonText, student = null) {
+    const cat = String(catText || '').replace(/\s+/g, '').trim();
+    const reason = String(reasonText || '').trim();
 
     if (cat.includes('질병')) return '병';
     if (cat.includes('미인정') || cat.includes('무단')) return '미';
     if (cat.includes('기타')) return '기';
 
-    if (cat.includes('인정')) {
-      if (/생리|월경/.test(reason)) return '인(생리)';
-      if (/체험|교외/.test(reason)) return '인(체험)';
-      if (/전염|감염|법정|독감|코로나|인플루엔자|수두|결핵|홍역|유행성/.test(reason)) return '인(전염병)';
-      if (/경조|장례|조부|조모|외조|부친|모친|조부모|결혼|상\(/.test(reason)) return '인(경조사)';
-      return '인(체험)';
+    if (this.isApprovedCsvCategory(cat)) {
+      return this.classifyApprovedReason(reasonText, '', '인(공결)', student);
+    }
+
+    if (!cat && !reason) {
+      return '미(미입력)';
+    }
+
+    if (this.isUnapprovedPrepReason(reasonText, false)) {
+      return '미';
     }
 
     return '병';
   },
 
   /**
-   * 원적학급 월별 출결 현황 CSV 텍스트 파싱
+   * 원적학급 월별 출결 현황 CSV/XLSX 행 배열 파싱
+   * - 상단 제목/여백 행이 포함된 NEIS xlsx에서도 헤더 행 자동 탐색
+   * - context({ overridesMap, registryMap, parseIssues, fileName, sheetName }) 제공 시 사유 보완 및 상세 파싱 오류/경고 수집
    */
-  parseHomeroomCsv(csvRows, targetBan, allStudents) {
-    if (!csvRows || csvRows.length < 2) return [];
-    const headers = csvRows[0].map(h => String(h || '').replace(/\s+/g, '').trim());
+  parseHomeroomCsv(csvRows, targetBan, allStudents, context = null) {
+    const parseIssues = Array.isArray(context?.parseIssues) ? context.parseIssues : [];
+    const sourceLabel = context?.fileName
+      ? (context.sheetName && context.sheetName !== 'Sheet1' ? `${context.fileName} (${context.sheetName})` : context.fileName)
+      : '';
+    const attachIssues = (arr) => {
+      arr.parseIssues = parseIssues;
+      return arr;
+    };
+
+    if (!csvRows || csvRows.length < 2) {
+      if (csvRows && csvRows.some(r => Array.isArray(r) && r.some(c => String(c || '').trim()))) {
+        parseIssues.push({
+          severity: 'error',
+          who: sourceLabel || '업로드 파일',
+          when: '-',
+          message: '데이터 행이 부족하여 출결 내역을 읽을 수 없습니다.',
+          source: sourceLabel
+        });
+      }
+      return attachIssues([]);
+    }
+
+    // 상단 여백/제목 행이 있을 수 있으므로 실제 컬럼 헤더 행 탐색
+    let headerRowIdx = 0;
+    let headerFound = false;
+    const maxScan = Math.min(15, csvRows.length);
+    for (let r = 0; r < maxScan; r++) {
+      const cells = (csvRows[r] || []).map(h => String(h || '').replace(/\s+/g, '').trim());
+      const hasDateCol = cells.some(h => h.includes('일자') || h.includes('날짜'));
+      const hasPersonOrCat = cells.some(h => h === '번호' || h.includes('성명') || h.includes('이름') || h.includes('출결구분'));
+      if (hasDateCol && hasPersonOrCat) {
+        headerRowIdx = r;
+        headerFound = true;
+        break;
+      }
+    }
+
+    if (!headerFound && csvRows.some(r => Array.isArray(r) && r.some(c => String(c || '').trim()))) {
+      parseIssues.push({
+        severity: 'error',
+        who: sourceLabel || '업로드 파일',
+        when: '-',
+        message: '출결 헤더(일자·번호·성명·출결구분)를 찾지 못했습니다. NEIS 셀병합 해제 다운로드 양식인지 확인해 주세요.',
+        source: sourceLabel
+      });
+    }
+
+    const headers = (csvRows[headerRowIdx] || []).map(h => String(h || '').replace(/\s+/g, '').trim());
     const idxDate = headers.findIndex(h => h.includes('일자') || h.includes('날짜'));
+    const idxBan = headers.findIndex(h => h === '반' || h === '학급');
     const idxNum = headers.findIndex(h => h === '번호');
     const idxName = headers.findIndex(h => h.includes('성명') || h.includes('이름'));
     const idxCat = headers.findIndex(h => h.includes('출결구분') || h.includes('구분'));
@@ -385,43 +1101,309 @@ export const RollbookModel = {
     const pIdx = idxPeriods !== -1 ? idxPeriods : 4;
     const rIdx = idxReason !== -1 ? idxReason : 5;
 
+    const extractBanNum = (val) => {
+      const s = String(val || '').trim();
+      if (!s) return NaN;
+      const banMatch = s.match(/(\d+)\s*반/);
+      if (banMatch) return parseInt(banMatch[1], 10);
+      const hyphenMatch = s.match(/^\d+\s*-\s*(\d+)$/);
+      if (hyphenMatch) return parseInt(hyphenMatch[1], 10);
+      return parseInt(s, 10);
+    };
+
     const classStudents = (allStudents || []).filter(s => Number(s.ban) === Number(targetBan));
+    const overridesMap = context?.overridesMap instanceof Map ? context.overridesMap : null;
+    const registryMap = context?.registryMap instanceof Map ? context.registryMap : null;
     const entries = [];
 
-    for (let i = 1; i < csvRows.length; i++) {
+    for (let i = headerRowIdx + 1; i < csvRows.length; i++) {
       const row = csvRows[i];
       if (!row || row.length < 4) continue;
-      const dateStr = this.parseCsvDateString(row[dIdx]);
-      if (!dateStr) continue;
-
+      if (idxBan !== -1) {
+        const rowBanNum = extractBanNum(row[idxBan]);
+        if (!isNaN(rowBanNum) && rowBanNum !== Number(targetBan)) continue;
+      }
+      const rawDateVal = row[dIdx];
+      const dateStr = this.parseCsvDateString(rawDateVal);
       const numVal = parseInt(String(row[nIdx] || '').trim(), 10);
       const nameVal = String(row[nmIdx] || '').trim();
       const catText = String(row[cIdx] || '').trim();
-      const periods = this.parseCsvPeriods(row[pIdx]);
-      const reason = String(row[rIdx] || '').trim();
-      const status = this.classifyCsvAttendanceStatus(catText, reason);
+      if (!dateStr) {
+        const looksLikeAttendanceRow = /결석|지각|조퇴|결과|질병|미인정|무단|인정|기타/.test(catText) || (!isNaN(numVal) && !!nameVal);
+        if (looksLikeAttendanceRow && headerFound) {
+          parseIssues.push({
+            severity: 'error',
+            who: `${!isNaN(numVal) ? `${numVal}번 ` : ''}${nameVal || '(이름 없음)'}`,
+            when: String(rawDateVal ?? '').trim() || `(${i + 1}행 일자 공란)`,
+            message: `${sourceLabel ? `[${sourceLabel}] ` : ''}일자 형식을 인식하지 못해 건너뛰었습니다.`,
+            source: sourceLabel
+          });
+        }
+        continue;
+      }
+
+      const rawPeriodsText = String(row[pIdx] || '').trim();
+      const periods = this.parseCsvPeriods(rawPeriodsText);
+      const periodFallbackWarning = !!(rawPeriodsText && rawPeriodsText !== '-' && periods.length === 0);
+      const targetPeriods = periods.length > 0 ? periods : ['조', 1, 2, 3, 4, 5, 6, 7, '종'];
+      let reason = String(row[rIdx] || '').trim();
+      if (reason === '-') reason = '';
 
       let matchedStudent = classStudents.find(s => s.num === numVal && (!nameVal || s.name === nameVal));
       if (!matchedStudent && nameVal) {
         matchedStudent = classStudents.find(s => s.name === nameVal);
       }
+      if (!matchedStudent && !isNaN(numVal)) {
+        matchedStudent = classStudents.find(s => s.num === numVal && (s.isPlaceholderName || /자퇴|전출|유예/.test(s.pRemark || '')));
+      }
+
+      const studentId = matchedStudent ? matchedStudent.studentId : '';
+      let status = this.classifyCsvAttendanceStatus(catText, reason, matchedStudent);
+      let inferredSource = '';
+      const cleanCat = catText.replace(/\s+/g, '').trim();
+      const isApprovedCat = this.isApprovedCsvCategory(catText);
+      const pendingMissingWarning = !cleanCat && !reason;
+      const unknownCategoryWarning = !pendingMissingWarning && !/(질병|미인정|무단|기타|인정)/.test(cleanCat);
+
+      // NEIS CSV/XLSX에서 사유를 비워둔 실제 출석인정 행만 기존 출석부·결석계·고정일정에서 사유/유형 보완
+      if (isApprovedCat && !reason && studentId) {
+        let existingReason = '';
+        let existingStatus = '';
+
+        if (overridesMap) {
+          for (const p of targetPeriods) {
+            const ov = overridesMap.get(`${dateStr}_${p}_${studentId}`);
+            if (ov) {
+              if (!existingReason && ov.reason) existingReason = String(ov.reason).trim();
+              if (!existingStatus && /^인\(/.test(String(ov.status || '').trim())) {
+                existingStatus = String(ov.status).trim();
+              }
+            }
+          }
+          if (existingReason || existingStatus) inferredSource = 'rollbook';
+        }
+
+        if (!existingReason && !existingStatus && registryMap) {
+          for (const p of targetPeriods) {
+            const reg = registryMap.get(`${dateStr}_${p}_${studentId}`);
+            if (reg) {
+              const regReason = String(reg.record?.reason || '').trim();
+              if (!existingReason && regReason) existingReason = regReason;
+              if (!existingStatus && /^인\(/.test(String(reg.rawStatus || '').trim())) {
+                existingStatus = String(reg.rawStatus).trim();
+              }
+            }
+          }
+          if (existingReason || existingStatus) inferredSource = 'registry';
+        }
+
+        if (!existingReason && !existingStatus && matchedStudent?.weeklyAtt) {
+          const dow = AcademicConfig.getDayOfWeek(dateStr);
+          const wType = String(matchedStudent.weeklyAtt[dow]?.type || '').trim();
+          if (wType.includes('체험')) {
+            existingStatus = '인(체험)';
+            inferredSource = 'weekly';
+          } else if (/공결/.test(wType)) {
+            existingStatus = '인(공결)';
+            existingReason = wType;
+            inferredSource = 'weekly';
+          } else if (/위탁|현장실습/.test(wType)) {
+            existingStatus = this.classifyApprovedReason(wType, '', '인(공결)', matchedStudent);
+            existingReason = wType;
+            inferredSource = 'weekly';
+          }
+        }
+
+        if (existingReason) {
+          reason = existingReason;
+          status = this.classifyCsvAttendanceStatus(catText, reason, matchedStudent);
+        } else if (existingStatus) {
+          status = existingStatus;
+        }
+      }
+
+      const reasonMissingWarning = isApprovedCat && !reason && !inferredSource;
 
       entries.push({
         date: dateStr,
         month: dateStr.slice(0, 7), // YYYY-MM
         ban: targetBan,
         num: matchedStudent ? matchedStudent.num : (isNaN(numVal) ? '' : numVal),
-        name: matchedStudent ? matchedStudent.name : nameVal,
-        studentId: matchedStudent ? matchedStudent.studentId : '',
+        name: matchedStudent ? (matchedStudent.isPlaceholderName && nameVal ? nameVal : matchedStudent.name) : nameVal,
+        studentId,
         catText,
         status,
-        periods: periods.length > 0 ? periods : ['조', 1, 2, 3, 4, 5, 6, 7, '종'],
+        periods: targetPeriods,
+        rawPeriodsText,
         reason,
+        inferredSource,
+        reasonMissingWarning,
+        pendingMissingWarning,
+        unknownCategoryWarning,
+        periodFallbackWarning,
+        duplicatePeriodWarning: false,
+        duplicatePeriods: [],
+        source: sourceLabel,
         matched: !!matchedStudent
       });
     }
 
-    return entries;
+    return attachIssues(entries);
+  },
+
+  /**
+   * 파싱 결과(entries)와 파일/행 오류(parseIssues)를 누가·언제·어떤 오류인지 상세 목록으로 정리
+   */
+  collectCsvUploadIssues(entries = [], parseIssues = [], monthFilter = 'ALL') {
+    const items = [];
+    const filteredEntries = (entries || []).filter(e => monthFilter === 'ALL' || e.month === monthFilter);
+
+    (parseIssues || []).forEach(issue => {
+      const whenStr = String(issue.when || '');
+      const issueMonthMatch = whenStr.match(/^(\d{4}-\d{2})-/);
+      if (monthFilter !== 'ALL' && issueMonthMatch && issueMonthMatch[1] !== monthFilter) return;
+      items.push({
+        severity: issue.severity === 'warning' ? 'warning' : 'error',
+        who: issue.who || issue.source || '파일',
+        when: issue.when || '-',
+        detail: issue.message || '파싱 오류'
+      });
+    });
+
+    filteredEntries.forEach(e => {
+      const who = `${e.num !== '' && e.num !== undefined ? `${e.num}번 ` : ''}${e.name || '(이름 없음)'}`;
+      const periodsLabel = Array.isArray(e.periods) && e.periods.length > 0 ? e.periods.join(',') : '-';
+
+      if (!e.matched) {
+        items.push({
+          severity: 'error',
+          who,
+          when: `${e.date} (${periodsLabel})`,
+          detail: `${e.ban}반 학생 명단에서 일치하는 학생을 찾지 못해 반영에서 제외됩니다. (원본 구분: ${e.catText || '-'})`
+        });
+      }
+      if (e.matched && e.reasonMissingWarning) {
+        items.push({
+          severity: 'warning',
+          who,
+          when: `${e.date} (${periodsLabel})`,
+          detail: `원본 구분 '${e.catText}'의 사유가 비어 있어 공결/체험 세부 분류 확인이 필요합니다. (현재 '${e.status}')`
+        });
+      }
+      if (e.pendingMissingWarning || this.isPendingMissingAttendanceStatus(e.status)) {
+        items.push({
+          severity: 'warning',
+          who,
+          when: `${e.date} (${periodsLabel})`,
+          detail: `출결구분과 사유가 모두 미입력 상태입니다. 각 교시는 '미'로 표시되지만 통계에서는 제외되며 출석부에 경고가 표시됩니다.`
+        });
+      }
+      if (e.unknownCategoryWarning) {
+        items.push({
+          severity: 'warning',
+          who,
+          when: `${e.date} (${periodsLabel})`,
+          detail: `원본 구분 '${e.catText || '공란'}'을 질병·인정·미인정·기타로 판별하지 못해 '${e.status}'로 기본 분류되었습니다.`
+        });
+      }
+      if (e.periodFallbackWarning) {
+        items.push({
+          severity: 'warning',
+          who,
+          when: e.date,
+          detail: `결시교시 '${e.rawPeriodsText}'를 해석하지 못해 전교시(조~종)로 처리되었습니다.`
+        });
+      }
+      if (e.duplicatePeriodWarning) {
+        items.push({
+          severity: 'warning',
+          who,
+          when: `${e.date} (${(e.duplicatePeriods || []).join(',')})`,
+          detail: `동일 학생·날짜·교시 행이 중복되어 뒤쪽 행 기준으로 덮어쓰기됩니다.`
+        });
+      }
+    });
+
+    return items;
+  },
+
+  /**
+   * 재업로드 파일(entries)의 대상 반·월 기준으로 기존 출결기록(overridesMap) 중 파일에 없는 삭제 대상 산출
+   */
+  findCsvSyncDeleteTargets(entries = [], overridesMap = null, targetBan = 1, allStudents = [], monthFilter = 'ALL') {
+    const matchedEntries = (entries || []).filter(e =>
+      e.matched && e.studentId && (monthFilter === 'ALL' || e.month === monthFilter)
+    );
+    const targetMonths = monthFilter !== 'ALL'
+      ? new Set([monthFilter])
+      : new Set(matchedEntries.map(e => e.month).filter(Boolean));
+
+    if (!overridesMap || targetMonths.size === 0) {
+      return { staleRecords: [], groupedSummary: [] };
+    }
+
+    const uploadedKeySet = new Set();
+    matchedEntries.forEach(entry => {
+      (entry.periods || []).forEach(p => {
+        uploadedKeySet.add(`${entry.date}_${p}_${entry.studentId}`);
+      });
+    });
+
+    const banStudentMap = new Map();
+    (allStudents || []).forEach(s => {
+      if (Number(s.ban) === Number(targetBan) && s.studentId) {
+        banStudentMap.set(String(s.studentId), s);
+      }
+    });
+
+    const staleRecords = [];
+    for (const [key, rec] of overridesMap.entries()) {
+      if (!rec) continue;
+      const recDate = String(rec.date || '').trim();
+      const recMonth = recDate.slice(0, 7);
+      if (!targetMonths.has(recMonth)) continue;
+
+      const sid = String(rec.studentId || '').trim();
+      const st = banStudentMap.get(sid);
+      if (!st && Number(rec.ban) !== Number(targetBan)) continue;
+
+      const recStatus = String(rec.status || '').trim();
+      if (!recStatus || recStatus === '출석') continue;
+      if (uploadedKeySet.has(key)) continue;
+
+      staleRecords.push({
+        key,
+        date: recDate,
+        period: rec.period,
+        studentId: sid,
+        ban: String(st?.ban || rec.ban || targetBan),
+        num: String(st?.num ?? rec.num ?? ''),
+        name: String(st?.name || rec.name || ''),
+        room: rec.room || `${targetBan}반`,
+        status: recStatus
+      });
+    }
+
+    const periodOrder = (p) => (p === '조' ? 0 : (p === '종' ? 99 : (Number(p) || 50)));
+    const groupMap = new Map();
+    staleRecords.forEach(r => {
+      const gKey = `${r.date}_${r.studentId}_${r.status}`;
+      let g = groupMap.get(gKey);
+      if (!g) {
+        g = { date: r.date, num: r.num, name: r.name, status: r.status, periods: [] };
+        groupMap.set(gKey, g);
+      }
+      g.periods.push(r.period);
+    });
+
+    const groupedSummary = Array.from(groupMap.values())
+      .map(g => ({
+        ...g,
+        periods: g.periods.sort((a, b) => periodOrder(a) - periodOrder(b))
+      }))
+      .sort((a, b) => a.date.localeCompare(b.date) || (Number(a.num) || 0) - (Number(b.num) || 0));
+
+    return { staleRecords, groupedSummary };
   },
 
   /**
@@ -435,84 +1417,222 @@ export const RollbookModel = {
   },
 
   /**
-   * 특정 학년도(3월 ~ 익년 2월)의 전체 주차 생성
-   * - 학기('1': 3~8월, '2': 9~2월), 월, 월별 주차 자동 태깅
+   * 캘린더 서비스(학사일정 시트) + 행사및휴일(holidaysMap)의 개학식·방학식·졸업식·종업식 날짜를 분석해 1·2학기 시작/종료일 산출
+   * - 1학기: 3월 개학식 ~ 1학기 여름방학식(1학기 종업식) [7월까지]
+   * - 2학기: 2학기 개학식(여름방학 마지막 날의 다음날) ~ 2학기 종업식(졸업식) [8월부터]
    */
-  getAcademicWeeksForYear(academicYear = 2026) {
+  resolveSemesterBounds(academicYear = 2026, holidaysMap = null, calendarEvents = null) {
+    const y = Number(academicYear) || 2026;
+    const events = (holidaysMap && holidaysMap.fullDayEvents) ? holidaysMap.fullDayEvents : {};
+    const schoolEvents = (holidaysMap && holidaysMap.schoolEvents) ? holidaysMap.schoolEvents : {};
+    const nonSchoolHolidays = (holidaysMap && holidaysMap.nonSchoolHolidays) ? holidaysMap.nonSchoolHolidays : {};
+
+    const toDateObj = (str) => new Date(`${str}T00:00:00`);
+    const toDateStr = (d) => {
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      return `${yyyy}-${mm}-${dd}`;
+    };
+    const nextWeekday = (dateStr) => {
+      const d = toDateObj(dateStr);
+      d.setDate(d.getDate() + 1);
+      while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
+      return toDateStr(d);
+    };
+    const prevWeekday = (dateStr) => {
+      const d = toDateObj(dateStr);
+      d.setDate(d.getDate() - 1);
+      while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() - 1);
+      return toDateStr(d);
+    };
+
+    const mergedByDate = new Map();
+    const appendMerged = (dStr, txt) => {
+      if (!dStr || dStr < `${y}-03-01` || dStr > `${y + 1}-02-28` || !txt) return;
+      const cleanTxt = String(txt).trim();
+      if (!cleanTxt) return;
+      const prev = mergedByDate.get(dStr) || '';
+      if (!prev) {
+        mergedByDate.set(dStr, cleanTxt);
+      } else if (!prev.split('\n').includes(cleanTxt)) {
+        mergedByDate.set(dStr, `${prev}\n${cleanTxt}`);
+      }
+    };
+
+    if (Array.isArray(calendarEvents)) {
+      calendarEvents.forEach(ev => {
+        if (!ev || !ev.dateStr) return;
+        const dStr = String(ev.dateStr).trim();
+        if (ev.schoolYear && Number(ev.schoolYear) !== y) return;
+        appendMerged(dStr, ev.content || ev.title);
+      });
+    }
+    Object.entries(events).forEach(([dStr, name]) => appendMerged(dStr, name));
+    Object.entries(schoolEvents).forEach(([dStr, name]) => appendMerged(dStr, name));
+    Object.entries(nonSchoolHolidays).forEach(([dStr, name]) => appendMerged(dStr, name));
+    if (holidaysMap && holidaysMap.periodOverrides) {
+      Object.entries(holidaysMap.periodOverrides).forEach(([k, ov]) => {
+        if (!ov || !ov.eventName) return;
+        const dStr = String(k).split('.')[0];
+        appendMerged(dStr, ov.eventName);
+      });
+    }
+
+    const sortedEvents = Array.from(mergedByDate.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+
+    const findFirst = (minD, maxD, regex, excludeRegex = null) => {
+      const hit = sortedEvents.find(([d, name]) => {
+        if (d < minD || d > maxD) return false;
+        const clean = String(name).replace(/\s+/g, '');
+        if (excludeRegex && excludeRegex.test(clean)) return false;
+        return regex.test(clean);
+      });
+      return hit ? hit[0] : '';
+    };
+
+    const findLast = (minD, maxD, regex, excludeRegex = null) => {
+      let found = '';
+      for (const [d, name] of sortedEvents) {
+        if (d < minD || d > maxD) continue;
+        const clean = String(name).replace(/\s+/g, '');
+        if (excludeRegex && excludeRegex.test(clean)) continue;
+        if (regex.test(clean)) found = d;
+      }
+      return found;
+    };
+
+    // 1학기 시작: 3월 개학식 / 입학식 / 시업식
+    let sem1Start = findFirst(`${y}-03-01`, `${y}-03-31`, /개학식|입학식|시업식|개학|입학/, /방학|종업|졸업/);
+    if (!sem1Start) {
+      const d = new Date(y, 2, 2);
+      while (d.getDay() === 0 || d.getDay() === 6 || /삼일절|공휴일|휴일/.test(String(mergedByDate.get(toDateStr(d)) || ''))) {
+        d.setDate(d.getDate() + 1);
+        if (d.getDate() > 10) break;
+      }
+      sem1Start = toDateStr(d);
+    }
+
+    // 1학기 종료: 1학기 여름방학식 = 1학기 종업식 (7월 말 이전)
+    let sem1End = findFirst(`${y}-06-15`, `${y}-08-05`, /여름방학식|하계방학식|방학식|1학기.*종업|종업식/);
+    if (!sem1End) {
+      const firstSummerBreak = findFirst(`${y}-07-01`, `${y}-08-05`, /여름방학|하계방학|방학/);
+      if (firstSummerBreak) {
+        sem1End = prevWeekday(firstSummerBreak);
+      } else {
+        const julEnd = new Date(y, 6, 24);
+        while (julEnd.getDay() === 0 || julEnd.getDay() === 6) julEnd.setDate(julEnd.getDate() - 1);
+        sem1End = toDateStr(julEnd);
+      }
+    }
+
+    // 2학기 시작: 2학기 개학식 = 여름방학 마지막 날의 다음날 (8월)
+    let sem2Start = findFirst(`${y}-07-25`, `${y}-09-15`, /개학식|2학기개학|개학/, /방학식/);
+    if (!sem2Start) {
+      const lastSummerBreak = findLast(`${y}-07-15`, `${y}-08-31`, /여름방학|하계방학|방학/, /방학식/);
+      if (lastSummerBreak) {
+        sem2Start = nextWeekday(lastSummerBreak);
+      } else {
+        const augMid = new Date(y, 7, 17);
+        while (augMid.getDay() === 0 || augMid.getDay() === 6) augMid.setDate(augMid.getDate() + 1);
+        sem2Start = toDateStr(augMid);
+      }
+    }
+
+    // 2학기 종료: 2학기 종업식 = 졸업식 날짜
+    let sem2End = findFirst(`${y}-12-01`, `${y + 1}-02-28`, /졸업식|졸업|종업식|2학기.*종업/);
+    if (!sem2End) {
+      sem2End = (y === 2026 && AcademicConfig.graduationDate) ? AcademicConfig.graduationDate : `${y + 1}-01-08`;
+    }
+
+    return { sem1Start, sem1End, sem2Start, sem2End, mergedByDate };
+  },
+
+  /**
+   * 특정 학년도의 1·2학기 전체 주차 생성 (학사일정 개학식~방학식/종업식·졸업식 범위만 포함)
+   * - 월별 구분 없이 각 학기 시작일이 포함된 주를 1주차로 연속 넘버링 ('1주차', '2주차', ..., '5주차')
+   * - 방학 전 기간 등 학기 범위 밖 및 평일 전체가 방학인 주는 제외
+   */
+  getAcademicWeeksForYear(academicYear = 2026, holidaysMap = null, calendarEvents = null) {
     const y = Number(academicYear) || 2026;
     const weeks = [];
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    // 학년도 시작일(3월 1일)이 속한 주의 월요일 (토/일이면 다음 주 월요일)
-    const march1 = new Date(y, 2, 1);
-    const dow = march1.getDay();
-    const startMon = new Date(march1);
-    if (dow === 6) startMon.setDate(march1.getDate() + 2);
-    else if (dow === 0) startMon.setDate(march1.getDate() + 1);
-    else startMon.setDate(march1.getDate() - (dow - 1));
+    const { sem1Start, sem1End, sem2Start, sem2End, mergedByDate } = this.resolveSemesterBounds(y, holidaysMap, calendarEvents);
 
-    // 학년도 종료일(익년 2월 말일)
-    const febEnd = new Date(y + 1, 2, 0);
+    const getMondayOfDate = (dateStr) => {
+      const d = new Date(`${dateStr}T00:00:00`);
+      const dow = d.getDay();
+      if (dow === 6) d.setDate(d.getDate() + 2);
+      else if (dow === 0) d.setDate(d.getDate() + 1);
+      else d.setDate(d.getDate() - (dow - 1));
+      return d;
+    };
+
     const dayNames = ['일', '월', '화', '수', '목', '금', '토'];
-    const semCounters = { '1': 0, '2': 0 };
-    const monthCounters = {};
+    const buildSemesterWeeks = (semester, startStr, endStr) => {
+      if (!startStr || !endStr || startStr > endStr) return;
+      let cursor = getMondayOfDate(startStr);
+      const endMon = getMondayOfDate(endStr);
+      let semWeekNum = 0;
 
-    let cursor = new Date(startMon);
-    while (cursor <= febEnd) {
-      const days = [];
-      for (let d = 0; d < 5; d++) {
-        const date = new Date(cursor.getTime() + d * 86400000);
-        const yyyy = date.getFullYear();
-        const mm = String(date.getMonth() + 1).padStart(2, '0');
-        const dd = String(date.getDate()).padStart(2, '0');
-        days.push({
-          dateStr: `${yyyy}-${mm}-${dd}`,
-          displayDate: `${mm}.${dd}`,
-          label: `${mm}.${dd}`,
-          fullDisplayDate: `${yyyy}년 ${parseInt(mm, 10)}월 ${parseInt(dd, 10)}일`,
-          dayOfWeek: dayNames[date.getDay()],
-          dateObj: date
+      while (cursor <= endMon) {
+        const days = [];
+        for (let d = 0; d < 5; d++) {
+          const date = new Date(cursor.getTime() + d * 86400000);
+          const yyyy = date.getFullYear();
+          const mm = String(date.getMonth() + 1).padStart(2, '0');
+          const dd = String(date.getDate()).padStart(2, '0');
+          days.push({
+            dateStr: `${yyyy}-${mm}-${dd}`,
+            displayDate: `${mm}.${dd}`,
+            label: `${mm}.${dd}`,
+            fullDisplayDate: `${yyyy}년 ${parseInt(mm, 10)}월 ${parseInt(dd, 10)}일`,
+            dayOfWeek: dayNames[date.getDay()],
+            dateObj: date
+          });
+        }
+
+        // 평일 5일 모두가 '방학'(방학식 제외)이고 개학·종업·졸업 행사가 없으면 드롭다운에서 제외
+        const isAllVacationWeek = days.every(day => {
+          const ev = String(mergedByDate.get(day.dateStr) || '').replace(/\s+/g, '');
+          return /방학(?!식)/.test(ev) && !/개학|입학|졸업|종업/.test(ev);
         });
+
+        if (!isAllVacationWeek) {
+          semWeekNum += 1;
+          const repDate = days[2].dateObj;
+          const repCalYear = repDate.getFullYear();
+          const repMonth = repDate.getMonth() + 1;
+
+          const monStart = new Date(days[0].dateObj);
+          monStart.setHours(0, 0, 0, 0);
+          const sunEnd = new Date(monStart.getTime() + 6 * 86400000);
+          const isCurrent = today >= monStart && today <= sunEnd;
+
+          weeks.push({
+            weekId: days[0].dateStr,
+            weekNum: semWeekNum,
+            academicYear: y,
+            semester,
+            calYear: repCalYear,
+            month: repMonth,
+            label: `${semWeekNum}주차 (${days[0].displayDate} ~ ${days[4].displayDate})${isCurrent ? ' ★ [이번 주]' : ''}`,
+            shortLabel: `${semWeekNum}주차`,
+            title: `${y}학년도 ${semester}학기 ${semWeekNum}주차`,
+            rangeStr: `${days[0].displayDate} ~ ${days[4].displayDate}`,
+            isCurrent,
+            days
+          });
+        }
+
+        cursor = new Date(cursor.getTime() + 7 * 86400000);
       }
+    };
 
-      // 수요일(대표일) 기준으로 소속 월·학기 결정
-      const repDate = days[2].dateObj;
-      const repCalYear = repDate.getFullYear();
-      const repMonth = repDate.getMonth() + 1;
-
-      // 범위 밖(2월 이전이나 익년 3월 이후) 주차는 제외
-      if ((repCalYear === y && repMonth >= 3) || (repCalYear === y + 1 && repMonth <= 2)) {
-        const semester = (repMonth >= 3 && repMonth <= 8) ? '1' : '2';
-        semCounters[semester] += 1;
-        const mKey = `${repCalYear}-${repMonth}`;
-        monthCounters[mKey] = (monthCounters[mKey] || 0) + 1;
-        const monthWeekNum = monthCounters[mKey];
-
-        const monStart = new Date(days[0].dateObj);
-        monStart.setHours(0, 0, 0, 0);
-        const sunEnd = new Date(monStart.getTime() + 6 * 86400000);
-        const isCurrent = today >= monStart && today <= sunEnd;
-
-        weeks.push({
-          weekId: days[0].dateStr,
-          weekNum: semCounters[semester],
-          academicYear: y,
-          semester,
-          calYear: repCalYear,
-          month: repMonth,
-          monthWeekNum,
-          label: `${repMonth}월 ${monthWeekNum}주차 (${days[0].displayDate} ~ ${days[4].displayDate})${isCurrent ? ' ★ [이번 주]' : ''}`,
-          shortLabel: `${repMonth}월 ${monthWeekNum}주차`,
-          title: `${y}학년도 ${semester}학기 ${repMonth}월 ${monthWeekNum}주차`,
-          rangeStr: `${days[0].displayDate} ~ ${days[4].displayDate}`,
-          isCurrent,
-          days
-        });
-      }
-
-      cursor = new Date(cursor.getTime() + 7 * 86400000);
-    }
+    buildSemesterWeeks('1', sem1Start, sem1End);
+    buildSemesterWeeks('2', sem2Start, sem2End);
 
     return weeks;
   },
@@ -520,25 +1640,34 @@ export const RollbookModel = {
   /**
    * Generate Academic Weeks (현재 학년도 전체 주차)
    */
-  getAcademicWeeks() {
-    return this.getAcademicWeeksForYear(this.getAcademicYearForDate());
+  getAcademicWeeks(holidaysMap = null, calendarEvents = null) {
+    return this.getAcademicWeeksForYear(this.getAcademicYearForDate(), holidaysMap, calendarEvents);
   },
 
   /**
    * Get formatted info for today's date
    */
-  getTodayInfo(customDate = null) {
+  getTodayInfo(customDate = null, holidaysMap = null, calendarEvents = null) {
     const today = customDate ? new Date(customDate) : new Date();
     const yyyy = today.getFullYear();
     const mm = String(today.getMonth() + 1).padStart(2, '0');
     const dd = String(today.getDate()).padStart(2, '0');
     const dayNames = ['일', '월', '화', '수', '목', '금', '토'];
     const dayName = dayNames[today.getDay()];
-    const currentWeekNum = this.getCurrentWeekNum(today);
+    const academicYear = this.getAcademicYearForDate(today);
+    const yearWeeks = this.getAcademicWeeksForYear(academicYear, holidaysMap, calendarEvents);
+    const todayStr = `${yyyy}-${mm}-${dd}`;
+    const matchedWeek = yearWeeks.find(w => w.isCurrent) || yearWeeks.find(w => w.days.some(d => d.dateStr === todayStr));
+    const currentWeekNum = matchedWeek ? matchedWeek.weekNum : this.getCurrentWeekNum(today);
+    const weekLabel = matchedWeek ? `${matchedWeek.semester}학기 ${matchedWeek.weekNum}주차` : `${currentWeekNum}주차`;
 
     return {
-      dateStr: `${yyyy}-${mm}-${dd}`,
+      dateStr: todayStr,
       display: `${yyyy}.${mm}.${dd} (${dayName})`,
+      fullDisplayDate: `${yyyy}년 ${parseInt(mm, 10)}월 ${parseInt(dd, 10)}일`,
+      dayOfWeek: dayName,
+      weekNum: currentWeekNum,
+      weekLabel,
       currentWeekNum,
       dateObj: today
     };
@@ -583,6 +1712,7 @@ export const RollbookModel = {
     const s = (status || '').trim();
     if (!s || s === '출석') return '';
     if (s.startsWith('인')) return '인'; // 인정 4종(생리, 체험, 경조사, 전염병) 모두 좁은 칸에는 '인'
+    if (s.startsWith('미')) return '미'; // '미' 및 '미(미입력)' 모두 좁은 칸에는 '미'
     return s;
   },
 
@@ -591,10 +1721,12 @@ export const RollbookModel = {
    */
   getStatusRemarkText(status) {
     const s = (status || '').trim();
+    if (this.isPendingMissingAttendanceStatus(s)) return '구분미입력';
     if (s === '인(생리)' || s === '생리' || s === '생결' || s === '생') return '생리';
     if (s === '인(체험)' || s === '체험' || s === '체') return '체험';
     if (s === '인(경조사)' || s === '경조사' || s === '경') return '경조사';
     if (s === '인(전염병)' || s === '전염병' || s === '전') return '전염병';
+    if (s === '인(공결)' || s === '공결') return '공결';
     return '';
   },
 
@@ -607,9 +1739,11 @@ export const RollbookModel = {
   getNextAttendanceStatus(currentStatus, originalStatus = '') {
     const orig = (originalStatus || '').trim();
     const curr = (currentStatus || '').trim();
-    const baseCycle = ['', '미', '인(생리)', '인(체험)', '인(경조사)', '인(전염병)', '병', '기'];
-    const cycle = (orig && !baseCycle.includes(orig)) ? [orig, ...baseCycle] : baseCycle;
-    const idx = cycle.indexOf(curr);
+    const baseCycle = ['', '미', '인(생리)', '병', '기'];
+    const isInCategory = (s) => /^인(\(|$)/.test(s) || s === '생리' || s === '체험' || s === '경조사' || s === '전염병' || s === '공결';
+    const normalizedCurr = isInCategory(curr) ? '인(생리)' : curr;
+    const cycle = (orig && !baseCycle.includes(orig) && !isInCategory(orig)) ? [orig, ...baseCycle] : baseCycle;
+    const idx = cycle.indexOf(normalizedCurr);
     if (idx === -1) return cycle[1] || '';
     return cycle[(idx + 1) % cycle.length];
   },
@@ -620,9 +1754,11 @@ export const RollbookModel = {
   getPrevAttendanceStatus(currentStatus, originalStatus = '') {
     const orig = (originalStatus || '').trim();
     const curr = (currentStatus || '').trim();
-    const baseCycle = ['', '미', '인(생리)', '인(체험)', '인(경조사)', '인(전염병)', '병', '기'];
-    const cycle = (orig && !baseCycle.includes(orig)) ? [orig, ...baseCycle] : baseCycle;
-    const idx = cycle.indexOf(curr);
+    const baseCycle = ['', '미', '인(생리)', '병', '기'];
+    const isInCategory = (s) => /^인(\(|$)/.test(s) || s === '생리' || s === '체험' || s === '경조사' || s === '전염병' || s === '공결';
+    const normalizedCurr = isInCategory(curr) ? '인(생리)' : curr;
+    const cycle = (orig && !baseCycle.includes(orig) && !isInCategory(orig)) ? [orig, ...baseCycle] : baseCycle;
+    const idx = cycle.indexOf(normalizedCurr);
     if (idx === -1) return cycle[cycle.length - 1];
     return cycle[(idx - 1 + cycle.length) % cycle.length];
   },
@@ -637,9 +1773,10 @@ export const RollbookModel = {
     if (s === '인(체험)' || s === '체험') return 'cheheom';
     if (s === '인(경조사)' || s === '경조사') return 'gyeongjosa';
     if (s === '인(전염병)' || s === '전염병') return 'jeonyeom';
+    if (s === '인(공결)' || s === '공결') return 'gonggyeol';
     if (s.startsWith('인')) return 'saenggyeol';
     if (s === '병') return 'jilbyeong';
-    if (s === '미') return 'miinjeong';
+    if (s === '미' || this.isPendingMissingAttendanceStatus(s)) return 'miinjeong';
     if (s === '기') return 'gita';
     return 'gita';
   },
@@ -654,7 +1791,33 @@ export const RollbookModel = {
     if (s === '인(체험)') return '체험';
     if (s === '인(경조사)') return '경조사';
     if (s === '인(전염병)') return '전염병';
+    if (s === '인(공결)') return '공결';
     return s;
+  },
+
+  /**
+   * 특정 날짜(YYYY-MM-DD) 기준 학생 재적 여부 판정
+   * - P열에 자퇴/전출/유예 포함 + E열 변동일: 변동일(포함)까지 재적, 이후 제외
+   * - P열에 전입/재입학 포함 + E열 변동일: 변동일(포함)부터 재적, 이전 제외
+   */
+  isStudentEnrolledOnDate(student, dateStr = null) {
+    if (!student) return false;
+    const pRemark = (student.pRemark || '').trim();
+    const changeDate = student.enrollmentChangeDate || '';
+    const isExit = /자퇴|전출|유예/.test(pRemark);
+    const isEntry = /전입|재입학/.test(pRemark);
+
+    if (isExit) {
+      if (!changeDate) return false;
+      if (!dateStr) return false;
+      return dateStr <= changeDate;
+    }
+    if (isEntry) {
+      if (!changeDate) return true;
+      if (!dateStr) return true;
+      return dateStr >= changeDate;
+    }
+    return true;
   },
 
   /**
@@ -662,7 +1825,10 @@ export const RollbookModel = {
    */
   getSpecialMarkOnly(student, dateStr = null, showSpecialStudent = false) {
     const pRemark = student ? (student.pRemark || '') : '';
-    if (pRemark.includes('자퇴') || pRemark.includes('위탁') || pRemark.includes('전출')) {
+    if (!this.isStudentEnrolledOnDate(student, dateStr)) {
+      return { text: pRemark || '비재적', isShaded: true };
+    }
+    if (pRemark.includes('위탁') && !/자퇴|전출|유예/.test(pRemark)) {
       return { text: pRemark, isShaded: true };
     }
     if (showSpecialStudent && pRemark.includes('특수')) return { text: '특', isShaded: true };
@@ -722,14 +1888,13 @@ export const RollbookModel = {
     if (type.includes('생리') || reason.includes('생리')) {
       rawStatus = '인(생리)';
     } else if (type.includes('인정') || type.includes('출석인정')) {
-      if (reason.includes('체험') || subType.includes('체험')) rawStatus = '인(체험)';
-      else if (reason.includes('경조') || subType.includes('경조')) rawStatus = '인(경조사)';
-      else if (reason.includes('전염') || reason.includes('코로나') || reason.includes('독감')) rawStatus = '인(전염병)';
-      else rawStatus = '인(체험)';
+      rawStatus = this.classifyApprovedReason(reason, subType, '인(공결)');
     } else if (type.includes('미인정') || type.includes('무단')) {
       rawStatus = '미';
     } else if (type.includes('기타')) {
       rawStatus = '기';
+    } else if (this.isUnapprovedPrepReason(reason, false)) {
+      rawStatus = '미';
     } else if (type.includes('질병') || reason.includes('감기') || reason.includes('병원') || reason.includes('진료')) {
       rawStatus = '병';
     }
@@ -929,6 +2094,7 @@ export const RollbookModel = {
       const displayText = this.getStatusDisplayText(rawStatus);
       const remarkText = this.getStatusRemarkText(rawStatus);
       const cat = this.getCategoryFromRawStatus(rawStatus);
+      const isPendingMissing = this.isPendingMissingAttendanceStatus(rawStatus);
 
       return {
         text: displayText,
@@ -937,6 +2103,7 @@ export const RollbookModel = {
         isShaded: true,
         is50Dark: false,
         isPresent: false,
+        isPendingMissing,
         category: cat,
         isOverridden: true,
         isRegistryPriority: false,
@@ -949,28 +2116,76 @@ export const RollbookModel = {
     return { ...def, rawStatus: def.text, remarkText: '', isOverridden: false, isRegistryPriority: false, hasConflict: false, docSubmitted: false };
   },
 
-  analyzeDailyAttendance(student, dayOfWeek, dateStr, overridesMap = null, showSpecialStudent = false, registryMap = null) {
+  analyzeDailyAttendance(student, dayOfWeek, dateStr, overridesMap = null, showSpecialStudent = false, registryMap = null, holidaysMap = null) {
+    if (!this.isStudentEnrolledOnDate(student, dateStr)) {
+      return {
+        isNormal: false,
+        isExcluded: true,
+        isAbsence: false,
+        isLate: false,
+        isEarlyLeave: false,
+        isClassSkipped: false,
+        summary: '',
+        sessions: []
+      };
+    }
+    const stGrade = holidaysMap ? this.getStudentGrade(student) : null;
+    if (holidaysMap && this.isNonSchoolHoliday(holidaysMap, dateStr, stGrade)) {
+      return {
+        isNormal: true,
+        isHoliday: true,
+        isAbsence: false,
+        isLate: false,
+        isEarlyLeave: false,
+        isClassSkipped: false,
+        summary: '',
+        sessions: []
+      };
+    }
     const maxPeriod = AcademicConfig.periodsPerDay[dayOfWeek] || 6;
     const periods = ['조'];
     for (let p = 1; p <= maxPeriod; p++) periods.push(p);
     periods.push('종');
 
-    const sessionResults = periods.map(p => {
+    // F열 X(수업 없음) 등으로 취소된 교시는 일별 출결 집계 대상 교시에서 제외
+    const activePeriods = holidaysMap
+      ? periods.filter(p => !this.isPeriodCancelled(holidaysMap, dateStr, p, stGrade))
+      : periods;
+
+    if (activePeriods.length === 0) {
+      return {
+        isNormal: true,
+        isAbsence: false,
+        isLate: false,
+        isEarlyLeave: false,
+        isClassSkipped: false,
+        summary: '',
+        sessions: []
+      };
+    }
+
+    const sessionResults = activePeriods.map(p => {
       const st = this.getEffectiveStudentPeriodStatus(student, dayOfWeek, p, dateStr, showSpecialStudent, overridesMap, registryMap);
+      const isPendingMissing = this.isPendingMissingAttendanceStatus(st.rawStatus || st.text);
       return {
         period: p,
         isPresent: st.isPresent,
+        isPendingMissing,
         rawStatus: st.rawStatus || st.text,
         category: st.category || 'present'
       };
     });
-    const absentSessions = sessionResults.filter(s => !s.isPresent);
-    const totalCount = sessionResults.length;
+    const hasPendingMissing = sessionResults.some(s => s.isPendingMissing);
+    // 출결구분·사유 미입력('미(미입력)') 교시는 일별·월별 통계 집계에서 제외
+    const statsSessions = sessionResults.filter(s => !s.isPendingMissing);
+    const absentSessions = statsSessions.filter(s => !s.isPresent);
+    const totalCount = statsSessions.length;
 
-    // 1. All sessions present
-    if (absentSessions.length === 0) {
+    // 1. All countable sessions present (or none)
+    if (totalCount === 0 || absentSessions.length === 0) {
       return {
         isNormal: true,
+        hasPendingMissing,
         isAbsence: false,
         isLate: false,
         isEarlyLeave: false,
@@ -990,11 +2205,12 @@ export const RollbookModel = {
       return Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0] || '';
     };
 
-    // 2. Full Day Absence: ALL sessions (조례, 1~max, 종례) are absent
+    // 2. Full Day Absence: ALL countable sessions are absent
     if (absentSessions.length === totalCount) {
       const mainReason = getMainReason(absentSessions);
       return {
         isNormal: false,
+        hasPendingMissing,
         isAbsence: true,
         isLate: false,
         isEarlyLeave: false,
@@ -1010,7 +2226,7 @@ export const RollbookModel = {
     let lastPresentIdx = -1;
 
     for (let i = 0; i < totalCount; i++) {
-      if (sessionResults[i].isPresent) {
+      if (statsSessions[i].isPresent) {
         if (firstPresentIdx === -1) firstPresentIdx = i;
         lastPresentIdx = i;
       }
@@ -1018,20 +2234,20 @@ export const RollbookModel = {
 
     // 지각: starting sessions up to first present are absent
     const isLate = firstPresentIdx > 0;
-    const lateSessions = isLate ? sessionResults.slice(0, firstPresentIdx) : [];
+    const lateSessions = isLate ? statsSessions.slice(0, firstPresentIdx) : [];
     const lateReason = isLate ? getMainReason(lateSessions) : '';
 
     // 조퇴: sessions after last present up to end are absent
     const isEarlyLeave = lastPresentIdx < totalCount - 1;
-    const earlyLeaveSessions = isEarlyLeave ? sessionResults.slice(lastPresentIdx + 1) : [];
+    const earlyLeaveSessions = isEarlyLeave ? statsSessions.slice(lastPresentIdx + 1) : [];
     const earlyLeaveReason = isEarlyLeave ? getMainReason(earlyLeaveSessions) : '';
 
     // 결과: middle sessions between first present and last present that are absent
     const skippedSessions = [];
     if (firstPresentIdx !== -1 && lastPresentIdx !== -1) {
       for (let i = firstPresentIdx + 1; i < lastPresentIdx; i++) {
-        if (!sessionResults[i].isPresent) {
-          skippedSessions.push(sessionResults[i]);
+        if (!statsSessions[i].isPresent) {
+          skippedSessions.push(statsSessions[i]);
         }
       }
     }
@@ -1047,6 +2263,7 @@ export const RollbookModel = {
 
     return {
       isNormal: false,
+      hasPendingMissing,
       isAbsence: false,
       isLate,
       isEarlyLeave,
@@ -1057,6 +2274,51 @@ export const RollbookModel = {
       summary: parts.join('·'),
       sessions: sessionResults
     };
+  },
+
+  /**
+   * 특정 반·주차(days) 내 '미(미입력)'(출결구분·사유 모두 미입력) 항목 수집
+   */
+  collectHomeroomPendingMissing(students = [], days = [], holidaysMap = null, overridesMap = null, registryMap = null, showSpecialStudents = false) {
+    const items = [];
+    if (!overridesMap || !students?.length || !days?.length) return items;
+
+    days.forEach(d => {
+      if (!d || !d.dateStr) return;
+      const maxP = AcademicConfig.periodsPerDay[d.dayOfWeek] || 6;
+      const periods = ['조'];
+      for (let p = 1; p <= maxP; p++) periods.push(p);
+      periods.push('종');
+
+      students.forEach(st => {
+        if (!this.isStudentEnrolledOnDate(st, d.dateStr)) return;
+        const stGrade = holidaysMap ? this.getStudentGrade(st) : null;
+        if (holidaysMap && this.isNonSchoolHoliday(holidaysMap, d.dateStr, stGrade)) return;
+
+        const missingPeriods = [];
+        periods.forEach(p => {
+          if (holidaysMap && this.isPeriodCancelled(holidaysMap, d.dateStr, p, stGrade)) return;
+          const eff = this.getEffectiveStudentPeriodStatus(st, d.dayOfWeek, p, d.dateStr, showSpecialStudents, overridesMap, registryMap);
+          if (eff && eff.isPendingMissing) {
+            missingPeriods.push(p);
+          }
+        });
+
+        if (missingPeriods.length > 0) {
+          items.push({
+            date: d.dateStr,
+            dayOfWeek: d.dayOfWeek,
+            label: d.displayDate || d.label || d.dateStr.slice(5),
+            studentId: st.studentId,
+            num: st.num,
+            name: st.name,
+            periods: missingPeriods
+          });
+        }
+      });
+    });
+
+    return items;
   },
 
   getShortReasonText(rawStatus) {
@@ -1075,8 +2337,8 @@ export const RollbookModel = {
   /**
    * Convert daily attendance analysis into an official Absence Report record object
    */
-  createAbsenceReportFromRollbook(student, dayOfWeek, dateStr, overridesMap = null) {
-    const analysis = this.analyzeDailyAttendance(student, dayOfWeek, dateStr, overridesMap);
+  createAbsenceReportFromRollbook(student, dayOfWeek, dateStr, overridesMap = null, holidaysMap = null) {
+    const analysis = this.analyzeDailyAttendance(student, dayOfWeek, dateStr, overridesMap, false, null, holidaysMap);
     if (analysis.isNormal) {
       return null;
     }
@@ -1196,7 +2458,7 @@ export const RollbookModel = {
     const dObj = new Date(targetDateStr + 'T12:00:00');
     const targetDayOfWeek = isNaN(dObj.getDay()) ? '월' : dayNames[dObj.getDay()];
 
-    const baseReport = this.createAbsenceReportFromRollbook(student, targetDayOfWeek, targetDateStr, overridesMap);
+    const baseReport = this.createAbsenceReportFromRollbook(student, targetDayOfWeek, targetDateStr, overridesMap, holidaysMap);
     if (!baseReport) return null;
 
     const isMatch = (rep) => {
@@ -1212,8 +2474,9 @@ export const RollbookModel = {
       return day === 0 || day === 6;
     };
 
+    const stGrade = this.getStudentGrade(student);
     const isHoliday = (dStr) => {
-      return !!(holidaysMap && holidaysMap.fullDayEvents && holidaysMap.fullDayEvents[dStr]);
+      return this.isNonSchoolHoliday(holidaysMap, dStr, stGrade);
     };
 
     const shiftDate = (dStr, deltaDays) => {
@@ -1254,7 +2517,7 @@ export const RollbookModel = {
       const dow = getDayOfWeek(curr);
       if (!dow || dow === '토' || dow === '일') continue;
 
-      const rep = this.createAbsenceReportFromRollbook(student, dow, curr, overridesMap);
+      const rep = this.createAbsenceReportFromRollbook(student, dow, curr, overridesMap, holidaysMap);
       if (isMatch(rep)) {
         matchedSchoolDays.unshift(curr);
       } else {
@@ -1278,7 +2541,7 @@ export const RollbookModel = {
       const dow = getDayOfWeek(curr);
       if (!dow || dow === '토' || dow === '일') continue;
 
-      const rep = this.createAbsenceReportFromRollbook(student, dow, curr, overridesMap);
+      const rep = this.createAbsenceReportFromRollbook(student, dow, curr, overridesMap, holidaysMap);
       if (isMatch(rep)) {
         matchedSchoolDays.push(curr);
       } else {
@@ -1312,8 +2575,11 @@ export const RollbookModel = {
     if (!student) return { text: '', isShaded: false, is50Dark: false, isPresent: true, category: 'present' };
     const pRemark = student.pRemark || '';
 
-    // 1. 자퇴 / 위탁 / 전출 -> 50% dark shading for entire row, not present
-    if (pRemark.includes('자퇴') || pRemark.includes('위탁') || pRemark.includes('전출')) {
+    // 1. 학적변동(자퇴/전출/유예/전입전) 또는 단순 위탁 -> 50% dark shading, not present
+    if (!this.isStudentEnrolledOnDate(student, dateStr)) {
+      return { text: pRemark || '제외', isShaded: true, is50Dark: true, isPresent: false, category: 'drop', isExcludedByEnrollment: true };
+    }
+    if (pRemark.includes('위탁') && !/자퇴|전출|유예/.test(pRemark)) {
       return { text: pRemark, isShaded: true, is50Dark: true, isPresent: false, category: 'drop' };
     }
 
@@ -1447,6 +2713,64 @@ export const RollbookModel = {
   },
 
   /**
+   * 선택과목 출석부 비고란용 4글자 핵심단어 추출
+   * - 복잡한 복합 사유 또는 4글자 초과 시 '원적참조' 반환
+   */
+  formatMovingRemark(baseRemark = '', periodStatusRemark = '', dailyReason = '') {
+    const rawReason = String(dailyReason || periodStatusRemark || '').trim();
+    const cleanBase = String(baseRemark || '').trim();
+
+    if (!rawReason) {
+      if (!cleanBase) return '';
+      return cleanBase.length <= 4 ? cleanBase : '원적참조';
+    }
+
+    // 복합 출결(예: '질병 지각 후 질병 조퇴(아토피)')은 즉시 원적참조
+    const actionMatches = rawReason.match(/결석|지각|조퇴|결과/g) || [];
+    if (actionMatches.length >= 2 || /후\s/.test(rawReason)) {
+      return '원적참조';
+    }
+
+    // 핵심 키워드 매칭 (최대 4글자)
+    const keywordRules = [
+      [/생리/, '생리통'],
+      [/체험/, '체험학습'],
+      [/경조사/, '경조사'],
+      [/전염병|감염병/, '전염병'],
+      [/독감/, '독감'],
+      [/코로나/, '코로나'],
+      [/골절/, '골절'],
+      [/태만/, '태만'],
+      [/늦잠/, '늦잠'],
+      [/감기/, '감기'],
+      [/몸살/, '몸살'],
+      [/복통/, '복통'],
+      [/두통/, '두통'],
+      [/치과/, '치과'],
+      [/병원|진료|외래/, '병원진료'],
+      [/대회/, '대회참가'],
+      [/면접/, '면접'],
+      [/논술/, '논술'],
+      [/실기/, '실기']
+    ];
+    for (const [regex, shortWord] of keywordRules) {
+      if (regex.test(rawReason)) return shortWord;
+    }
+
+    // 괄호 부가설명 및 앞쪽 출결구분 접두어 제거 후 4글자 이하이면 사용
+    let core = rawReason
+      .replace(/\([^)]*\)/g, '')
+      .replace(/^(질병|병결|병지각|병조퇴|병결과|인정|미인정|기타|결석|지각|조퇴|결과|병|인|미|기)\s*[·,/\-]?\s*/g, '')
+      .replace(/[·,\s]+/g, '')
+      .trim();
+
+    if (core && core.length <= 4) {
+      return core;
+    }
+    return '원적참조';
+  },
+
+  /**
    * Get effective display remark
    */
   getEffectiveDisplayRemark(pRemark, studentId, dateOrDays, overridesMap = null, showSpecialStudent = false, student = null, registryMap = null) {
@@ -1511,11 +2835,14 @@ export const RollbookModel = {
   /**
    * Check if a student is eligible for lunch on a specific day
    */
-  isStudentEatingLunch(student, dayOfWeek) {
+  isStudentEatingLunch(student, dayOfWeek, dateStr = null) {
     const pRemark = student.pRemark;
+    if (!this.isStudentEnrolledOnDate(student, dateStr)) {
+      return false;
+    }
 
-    // 순회, 자퇴, 위탁, 전출 -> Always excluded from lunch
-    if (pRemark.includes('순회') || pRemark.includes('자퇴') || pRemark.includes('위탁') || pRemark.includes('전출')) {
+    // 순회, 위탁 -> Always excluded from lunch
+    if (pRemark.includes('순회') || (pRemark.includes('위탁') && !/자퇴|전출|유예/.test(pRemark))) {
       return false;
     }
 
@@ -1532,51 +2859,161 @@ export const RollbookModel = {
 
   /**
    * Resolve period details for a classroom on a specific date:
-   * Returns { subj, teacher, room, status: 'normal'|'cancelled'|'swap'|'activity'|'holiday', activityTitle, students }
+   * Returns { subj, teacher, room, status: 'normal'|'cancelled'|'swap'|'activity'|'event'|'holiday', activityTitle, eventName, students }
    */
   getRoomPeriodRoster(allStudents, roomName, dateStr, dayOfWeek, periodNum, holidaysMap, overridesMap = null) {
-    const fullDayEvent = holidaysMap.fullDayEvents[dateStr];
-    if (fullDayEvent) {
+    const roomGradeMatch = String(roomName || '').match(/^([1-3])-/);
+    const roomGrade = roomGradeMatch ? roomGradeMatch[1] : null;
+    const gradeCal = (roomGrade && holidaysMap?.byGrade && holidaysMap.byGrade[roomGrade]) ? holidaysMap.byGrade[roomGrade] : holidaysMap;
+
+    // 1. 비등교 공휴일·휴업일 (휴일 컬럼 또는 구형 시트 공휴일)
+    if (this.isNonSchoolHoliday(holidaysMap, dateStr, roomGrade)) {
+      const holTitle = (gradeCal?.nonSchoolHolidays && gradeCal.nonSchoolHolidays[dateStr])
+        || (gradeCal?.fullDayEvents && gradeCal.fullDayEvents[dateStr])
+        || '휴일';
       return {
         room: roomName,
         periodNum,
         status: 'holiday',
-        title: fullDayEvent,
+        title: holTitle,
         students: []
       };
     }
 
+    // 2. 교시별 규칙 (periodOverrides 우선: 교시 교체/특별활동/단축/정상수업)
     const overrideKey = `${dateStr}.${periodNum}교시`;
-    const override = holidaysMap.periodOverrides[overrideKey];
+    const override = gradeCal && gradeCal.periodOverrides ? gradeCal.periodOverrides[overrideKey] : null;
 
-    // Cancelled period
     if (override && override.type === 'cancelled') {
       return {
         room: roomName,
         periodNum,
         status: 'cancelled',
-        title: '수업 없음 (단축)',
+        title: override.value || '수업 없음 (단축)',
+        eventName: override.eventName || '',
         students: []
       };
     }
 
-    // Special activity period (e.g. '봉사', '자율')
+    if (override && override.type === 'homeroom') {
+      return {
+        room: roomName,
+        periodNum,
+        status: 'homeroom',
+        title: override.value || '원적학급 수업',
+        eventName: override.eventName || '',
+        changcheCategory: override.changcheCategory || '',
+        isExam: !!override.isExam,
+        scheduleKey: override.scheduleKey || '',
+        isSwap: !!override.isSwap,
+        students: []
+      };
+    }
+
+    if (override && override.type === 'exam') {
+      return {
+        room: roomName,
+        periodNum,
+        status: 'exam',
+        title: override.value || '시험',
+        eventName: override.eventName || '',
+        changcheCategory: '',
+        isExam: true,
+        students: []
+      };
+    }
+
     if (override && override.type === 'activity') {
+      const val = String(override.value || '').trim();
+      const title = (val.endsWith('활동') || val.includes('행사')) ? val : `${val}활동`;
       return {
         room: roomName,
         periodNum,
         status: 'activity',
-        title: `${override.value}활동`,
+        title,
+        eventName: override.eventName || '',
+        changcheCategory: override.changcheCategory || '',
         students: []
       };
     }
 
-    // Determine target schedule key: default is `${dayOfWeek}${periodNum}` (e.g. '월1')
+    // 3. 종일 등교 행사 확인 (교시별 오버라이드가 없을 때 적용)
+    const schoolEventName = (gradeCal?.schoolEvents && gradeCal.schoolEvents[dateStr])
+      || (gradeCal?.fullDayEvents && gradeCal.fullDayEvents[dateStr])
+      || '';
+    const fullDayRule = gradeCal?.fullDayClassRules ? gradeCal.fullDayClassRules[dateStr] : null;
+
     let scheduleKey = `${dayOfWeek}${periodNum}`;
     let isSwap = false;
+    let eventName = (override && override.eventName) || schoolEventName || '';
+
     if (override && override.type === 'swap') {
       scheduleKey = override.value; // e.g. '금1'
       isSwap = true;
+    } else if (override && override.type === 'normal') {
+      // 명시적 정상수업 교시: 종일 행사 차단 무시
+      scheduleKey = `${dayOfWeek}${periodNum}`;
+    } else if (fullDayRule) {
+      if (fullDayRule.mode === 'normal') {
+        scheduleKey = `${dayOfWeek}${periodNum}`;
+      } else if (fullDayRule.mode === 'swap_day' && fullDayRule.value) {
+        scheduleKey = `${fullDayRule.value}${periodNum}`;
+        isSwap = true;
+      } else if (fullDayRule.mode === 'homeroom') {
+        const swappedScheduleKey = fullDayRule.swapDay ? `${fullDayRule.swapDay}${periodNum}` : '';
+        return {
+          room: roomName,
+          periodNum,
+          status: 'homeroom',
+          title: fullDayRule.value || '원적학급 수업',
+          eventName: fullDayRule.eventName || schoolEventName || '',
+          changcheCategory: fullDayRule.changcheCategory || '',
+          isExam: !!fullDayRule.isExam,
+          scheduleKey: swappedScheduleKey,
+          isSwap: !!fullDayRule.isSwap,
+          students: []
+        };
+      } else if (fullDayRule.mode === 'exam') {
+        return {
+          room: roomName,
+          periodNum,
+          status: 'exam',
+          title: fullDayRule.value || '시험',
+          eventName: fullDayRule.eventName || schoolEventName || '',
+          changcheCategory: '',
+          isExam: true,
+          students: []
+        };
+      } else if (fullDayRule.mode === 'activity') {
+        const val = String(fullDayRule.value || '').trim();
+        const title = (val.endsWith('활동') || val.includes('행사')) ? val : `${val}활동`;
+        return {
+          room: roomName,
+          periodNum,
+          status: 'activity',
+          title,
+          eventName: fullDayRule.eventName || schoolEventName || '',
+          changcheCategory: fullDayRule.changcheCategory || '',
+          students: []
+        };
+      } else {
+        return {
+          room: roomName,
+          periodNum,
+          status: 'event',
+          title: fullDayRule.eventName || schoolEventName || fullDayRule.value || '교내 행사',
+          changcheCategory: fullDayRule.changcheCategory || '',
+          students: []
+        };
+      }
+    } else if (schoolEventName) {
+      return {
+        room: roomName,
+        periodNum,
+        status: 'event',
+        title: schoolEventName,
+        students: []
+      };
     }
 
     // Find all students whose timetable has this room at this schedule key
@@ -1610,7 +3047,7 @@ export const RollbookModel = {
 
     assignedStudents.forEach(st => {
       const status = this.getEffectiveStudentPeriodStatus(st, dayOfWeek, periodNum, dateStr, false, overridesMap);
-      if (status.isPresent) {
+      if (status.isPresent || this.isPendingMissingAttendanceStatus(status.rawStatus)) {
         expectedAttendance++;
       } else if (status.category && stats[status.category] !== undefined) {
         stats[status.category]++;
@@ -1622,7 +3059,8 @@ export const RollbookModel = {
       periodNum,
       scheduleKey,
       isSwap,
-      subject: subject || (dayOfWeek === '수' && (periodNum === 5 || periodNum === 6) ? '창체' : '-'),
+      eventName,
+      subject: subject || (/^수[56]$/.test(scheduleKey) ? '창체' : '-'),
       teacher: teacher || '-',
       status: 'normal',
       students: assignedStudents,
@@ -1636,7 +3074,7 @@ export const RollbookModel = {
    * Calculate NEIS Monthly Attendance Summary for a homeroom class
    * Used by 담임교사 to close monthly attendance in NEIS without manual counting
    */
-  calculateNeisMonthlySummary(allStudents, banNum, year, month, overridesMap = null, showSpecialStudents = false) {
+  calculateNeisMonthlySummary(allStudents, banNum, year, month, overridesMap = null, showSpecialStudents = false, holidaysMap = null) {
     const banStudents = (allStudents || []).filter(s => s.ban === banNum);
     banStudents.sort((a, b) => a.num - b.num);
 
@@ -1674,7 +3112,7 @@ export const RollbookModel = {
       };
 
       dates.forEach(dInfo => {
-        const analysis = this.analyzeDailyAttendance(st, dInfo.dayOfWeek, dInfo.dateStr, overridesMap, showSpecialStudents);
+        const analysis = this.analyzeDailyAttendance(st, dInfo.dayOfWeek, dInfo.dateStr, overridesMap, showSpecialStudents, null, holidaysMap);
         if (analysis.isNormal) return;
 
         if (analysis.isAbsence) {
@@ -1731,6 +3169,631 @@ export const RollbookModel = {
       studentCount: banStudents.length,
       studentsData: studentsSummary,
       totals
+    };
+  },
+
+  /**
+   * 학생 객체에서 학년 추출 (학번 앞자리 1~3, 없으면 '3')
+   */
+  getStudentGrade(student) {
+    const sid = String(student?.studentId || '').trim();
+    const m = sid.match(/^([1-3])\d{4}$/);
+    if (m) return m[1];
+    return String(student?.grade || AcademicConfig.targetGrade || 3);
+  },
+
+  /**
+   * 교외체험학습 상태 여부 판정 ('인(체험)', '인/체험', '체험' 등)
+   */
+  isExperienceAttendanceStatus(rawStatus) {
+    const s = String(rawStatus || '').replace(/\s+/g, '').trim();
+    return s === '인(체험)' || s === '인/체험' || s === '체험' || s === '체' || s === '체험학습' || s === '교외체험학습';
+  },
+
+  /**
+   * 기존 DB에 '인(체험)'으로 잘못 들어간 대입 면접, 특수·순회학생 직업위탁/현장실습, 기타 공결 사유 판별
+   */
+  isNonExperienceReason(reasonText, student = null) {
+    const r = String(reasonText || '').replace(/\s+/g, '').trim();
+    if (!r) return false;
+    return this.classifyApprovedReason(r, '', '인(체험)', student) !== '인(체험)';
+  },
+
+  /**
+   * 미인정 결석 상태 여부 판정 ('미', '미인정', '무단' 등)
+   */
+  isUnexcusedAttendanceStatus(rawStatus) {
+    const s = String(rawStatus || '').replace(/\s+/g, '').trim();
+    return s === '미' || s.includes('미인정') || s.includes('무단');
+  },
+
+  /**
+   * 출석 통계 공통: 조회 대상 학년·학급 및 재적/제적생 분류 헬퍼
+   */
+  filterEnrolledStudents(allStudents, { grade = 'all', ban = 'all', startDate = '2026-03-01', endDate = '2027-02-28', todayStr = '', includeWithdrawn = false } = {}) {
+    const gradeFilter = String(grade || 'all');
+    const banFilter = String(ban || 'all');
+
+    const availableGradesSet = new Set();
+    (allStudents || []).forEach(st => {
+      availableGradesSet.add(this.getStudentGrade(st));
+    });
+    const availableGrades = Array.from(availableGradesSet).sort();
+
+    const periodStudents = (allStudents || []).filter(st => {
+      if (gradeFilter !== 'all' && this.getStudentGrade(st) !== gradeFilter) return false;
+      if (banFilter !== 'all' && Number(st.ban) !== Number(banFilter)) return false;
+
+      return (
+        this.isStudentEnrolledOnDate(st, startDate) ||
+        this.isStudentEnrolledOnDate(st, endDate) ||
+        (st.enrollmentChangeDate && st.enrollmentChangeDate >= startDate && st.enrollmentChangeDate <= endDate)
+      );
+    }).sort((a, b) => (a.ban - b.ban) || (a.num - b.num));
+
+    const currentEnrolledStudents = [];
+    const withdrawnStudents = [];
+    periodStudents.forEach(st => {
+      if (this.isStudentEnrolledOnDate(st, todayStr)) {
+        currentEnrolledStudents.push(st);
+      } else {
+        withdrawnStudents.push(st);
+      }
+    });
+
+    return {
+      availableGrades,
+      periodStudents,
+      currentEnrolledStudents,
+      withdrawnStudents,
+      filteredStudents: includeWithdrawn ? periodStudents : currentEnrolledStudents
+    };
+  },
+
+  /**
+   * 날짜(또는 학년도) 기준 학년도 전체 기간(YYYY-03-01 ~ (YYYY+1)-02-28/29) 반환
+   */
+  getAcademicYearBounds(dateStrOrYear) {
+    const academicYear = typeof dateStrOrYear === 'number'
+      ? dateStrOrYear
+      : this.getAcademicYearForDate(dateStrOrYear);
+    const y = Number(academicYear) || 2026;
+    const isLeap = ((y + 1) % 4 === 0 && ((y + 1) % 100 !== 0 || (y + 1) % 400 === 0));
+    return {
+      academicYear: y,
+      yearStart: `${y}-03-01`,
+      yearEnd: `${y + 1}-02-${isLeap ? '29' : '28'}`
+    };
+  },
+
+  /**
+   * 학교장허가 교외체험학습 일수·현황 통계 계산
+   * - 오전 반일(0.5일): 1~4교시(또는 조 단독) 중 1시간 이상 '인(체험)'/'체험'
+   * - 오후 반일(0.5일): 5~7교시(또는 종 단독) 중 1시간 이상 '인(체험)'/'체험'
+   * - 전일(1일): 오전 + 오후 모두 해당
+   * - 공휴일·휴업일·토·일요일 및 학적 비재적일은 자동 제외
+   * - 잔여일수 및 초과/주의 판정은 조회 기간이 1년 미만이어도 항상 해당 학년도 전체(03-01 ~ 익년 02-28/29) 누적 기준으로 계산
+   */
+  calculateExperienceLearningStats(allStudents, holidaysMap, overridesMap, registryMap = null, options = {}) {
+    const startDate = String(options.startDate || '').trim() || '2026-03-01';
+    const endDate = String(options.endDate || '').trim() || '2027-02-28';
+    const { academicYear, yearStart, yearEnd } = this.getAcademicYearBounds(startDate);
+    const calcStart = startDate < yearStart ? startDate : yearStart;
+    const calcEnd = endDate > yearEnd ? endDate : yearEnd;
+    const isPartialPeriod = startDate > yearStart || endDate < yearEnd;
+
+    const limitDays = (Number(options.limitDays) > 0) ? Number(options.limitDays) : 20;
+    const todayStr = String(options.todayStr || this.getTodayInfo().dateStr || '').trim();
+    const includeWithdrawn = !!options.includeWithdrawn;
+    const ignoreReasonFilter = !!options.ignoreReasonFilter;
+
+    let loadedOverridesInPeriod = 0;
+    if (overridesMap instanceof Map) {
+      overridesMap.forEach((rec) => {
+        if (rec && rec.date && rec.date >= startDate && rec.date <= endDate) {
+          loadedOverridesInPeriod += 1;
+        }
+      });
+    }
+
+    const {
+      availableGrades,
+      periodStudents,
+      currentEnrolledStudents,
+      withdrawnStudents,
+      filteredStudents
+    } = this.filterEnrolledStudents(allStudents, {
+      grade: options.grade,
+      ban: options.ban,
+      startDate,
+      endDate,
+      todayStr,
+      includeWithdrawn
+    });
+
+    // 학생별 교외체험학습 후보 날짜 수집 (overridesMap, registryMap) — 학년도 전체 기준 포함
+    const candidateDatesByStudent = new Map();
+    const addCandidate = (studentId, dateStr) => {
+      if (!studentId || !dateStr || dateStr < calcStart || dateStr > calcEnd) return;
+      if (!candidateDatesByStudent.has(studentId)) {
+        candidateDatesByStudent.set(studentId, new Set());
+      }
+      candidateDatesByStudent.get(studentId).add(dateStr);
+    };
+
+    if (overridesMap instanceof Map) {
+      overridesMap.forEach((rec) => {
+        if (!rec || !rec.date || !this.isExperienceAttendanceStatus(rec.status)) return;
+        const stId = String(rec.studentId || String(rec.key || '').split('_')[2] || '').trim();
+        addCandidate(stId, String(rec.date).trim());
+      });
+    }
+
+    if (registryMap instanceof Map) {
+      registryMap.forEach((regRec) => {
+        if (!regRec || !regRec.dateStr || !this.isExperienceAttendanceStatus(regRec.rawStatus)) return;
+        addCandidate(String(regRec.studentId || '').trim(), String(regRec.dateStr).trim());
+      });
+    }
+
+    // 고정 주간 체험학습이 시트에 있는 경우 해당 요일 날짜들도 후보에 포함
+    const studentsWithWeeklyExp = filteredStudents.filter(st =>
+      st.weeklyAtt && Object.values(st.weeklyAtt).some(w => w && w.type && w.type.includes('체험'))
+    );
+    if (studentsWithWeeklyExp.length > 0 && calcStart <= calcEnd) {
+      const dayNames = ['일', '월', '화', '수', '목', '금', '토'];
+      const cur = new Date(`${calcStart}T00:00:00`);
+      const end = new Date(`${calcEnd}T00:00:00`);
+      if (!isNaN(cur.getTime()) && !isNaN(end.getTime())) {
+        while (cur <= end) {
+          const dow = dayNames[cur.getDay()];
+          if (dow !== '일' && dow !== '토') {
+            const yyyy = cur.getFullYear();
+            const mm = String(cur.getMonth() + 1).padStart(2, '0');
+            const dd = String(cur.getDate()).padStart(2, '0');
+            const dStr = `${yyyy}-${mm}-${dd}`;
+            studentsWithWeeklyExp.forEach(st => {
+              if (st.weeklyAtt[dow]?.type?.includes('체험')) {
+                addCandidate(st.studentId, dStr);
+              }
+            });
+          }
+          cur.setDate(cur.getDate() + 1);
+        }
+      }
+    }
+
+    const dayNames = ['일', '월', '화', '수', '목', '금', '토'];
+    const roundHalf = (n) => Math.round(n * 10) / 10;
+
+    let applicantCount = 0;
+    let overLimitCount = 0;
+    let nearLimitCount = 0;
+    let totalDaysSum = 0;
+    let totalConfirmedDaysSum = 0;
+    let totalScheduledDaysSum = 0;
+    let candidateStudentCount = 0;
+    let excludedByReasonDateCount = 0;
+    const excludedByReasonStudents = new Set();
+    const excludedReasonCounts = new Map();
+
+    const rows = filteredStudents.map(st => {
+      const dateSet = candidateDatesByStudent.get(st.studentId);
+      const sortedDates = dateSet ? Array.from(dateSet).sort() : [];
+      if (sortedDates.some(d => d >= startDate && d <= endDate)) candidateStudentCount += 1;
+
+      let confirmedDays = 0;
+      let scheduledDays = 0;
+      let annualTotalDays = 0;
+      let amHalfCount = 0;
+      let pmHalfCount = 0;
+      let fullDayCount = 0;
+      const details = [];
+
+      sortedDates.forEach(dateStr => {
+        const inQueryPeriod = dateStr >= startDate && dateStr <= endDate;
+        const inAcademicYear = dateStr >= yearStart && dateStr <= yearEnd;
+        if (!inQueryPeriod && !inAcademicYear) return;
+
+        const dObj = new Date(`${dateStr}T00:00:00`);
+        if (isNaN(dObj.getTime())) return;
+        const dowIdx = dObj.getDay();
+        if (dowIdx === 0 || dowIdx === 6) return; // 주말 제외
+        if (this.isNonSchoolHoliday(holidaysMap, dateStr, this.getStudentGrade(st))) return; // 실제 공휴일·휴업일만 제외
+        if (!this.isStudentEnrolledOnDate(st, dateStr)) return; // 비재적일 제외
+
+        const dayOfWeek = dayNames[dowIdx];
+        const maxPeriod = AcademicConfig.periodsPerDay[dayOfWeek] || 6;
+        const amClassSlots = [1, 2, 3, 4];
+        const pmClassSlots = [5, 6, 7].filter(p => p <= maxPeriod);
+
+        const isExp = (p) => {
+          const eff = this.getEffectiveStudentPeriodStatus(st, dayOfWeek, p, dateStr, false, overridesMap, registryMap);
+          return this.isExperienceAttendanceStatus(eff.rawStatus || eff.text);
+        };
+
+        const amClassMatched = amClassSlots.filter(isExp);
+        const pmClassMatched = pmClassSlots.filter(isExp);
+        const hasMorningHomeroom = isExp('조');
+        const hasClosingHomeroom = isExp('종');
+
+        const amMatched = [
+          ...(hasMorningHomeroom ? ['조'] : []),
+          ...amClassMatched
+        ];
+        const pmMatched = [
+          ...pmClassMatched,
+          ...(hasClosingHomeroom ? ['종'] : [])
+        ];
+
+        // 수업 교시(1~4 vs 5~7) 기준으로 오전/오후 판정; 반대쪽 조·종례만 남아 1일로 부풀려지는 것 방지
+        const hasClassExp = amClassMatched.length > 0 || pmClassMatched.length > 0;
+        const hasAm = hasClassExp ? (amClassMatched.length > 0) : hasMorningHomeroom;
+        const hasPm = hasClassExp ? (pmClassMatched.length > 0) : hasClosingHomeroom;
+        if (!hasAm && !hasPm) return;
+
+        const reason = this.getDailyReason(
+          st.studentId,
+          dateStr,
+          overridesMap,
+          registryMap,
+          (raw) => this.isExperienceAttendanceStatus(raw)
+        ) || '';
+        // 기존 DB 데이터 안전장치: 대입 면접·특수/순회학생 직업위탁·현장실습 등 공결 사유가 적힌 날은 합산에서 제외
+        if (!ignoreReasonFilter && this.isNonExperienceReason(reason, st)) {
+          if (inQueryPeriod) {
+            excludedByReasonDateCount += 1;
+            excludedByReasonStudents.add(st.studentId);
+            excludedReasonCounts.set(reason, (excludedReasonCounts.get(reason) || 0) + 1);
+          }
+          return;
+        }
+
+        const units = (hasAm ? 0.5 : 0) + (hasPm ? 0.5 : 0);
+        if (inAcademicYear) {
+          annualTotalDays = roundHalf(annualTotalDays + units);
+        }
+        if (!inQueryPeriod) return;
+
+        const type = (hasAm && hasPm) ? '전일' : (hasAm ? '오전반일' : '오후반일');
+        const isFuture = !!(todayStr && dateStr > todayStr);
+
+        if (isFuture) scheduledDays = roundHalf(scheduledDays + units);
+        else confirmedDays = roundHalf(confirmedDays + units);
+
+        if (hasAm && hasPm) fullDayCount += 1;
+        else if (hasAm) amHalfCount += 1;
+        else pmHalfCount += 1;
+
+        const allMatched = [...amMatched, ...pmMatched].map(p => (p === '조' || p === '종') ? p : `${p}`);
+
+        details.push({
+          dateStr,
+          dayOfWeek,
+          type,
+          units,
+          periodsLabel: allMatched.join(','),
+          reason: reason || '교외체험학습',
+          isFuture
+        });
+      });
+
+      const totalDays = roundHalf(confirmedDays + scheduledDays);
+      // 잔여일수·초과/주의 판정은 항상 해당 학년도 전체(03-01~익년 02-28/29) 누적 사용일수 기준
+      const basisDays = isPartialPeriod ? annualTotalDays : totalDays;
+      const remainingDays = roundHalf(limitDays - basisDays);
+
+      let statusFlag = 'none';
+      if (basisDays > limitDays) statusFlag = 'over';
+      else if (basisDays >= Math.max(0, limitDays - 3)) statusFlag = 'near';
+      else if (totalDays > 0 || annualTotalDays > 0) statusFlag = 'normal';
+
+      if (totalDays > 0) applicantCount += 1;
+      if (statusFlag === 'over') overLimitCount += 1;
+      else if (statusFlag === 'near') nearLimitCount += 1;
+
+      totalDaysSum = roundHalf(totalDaysSum + totalDays);
+      totalConfirmedDaysSum = roundHalf(totalConfirmedDaysSum + confirmedDays);
+      totalScheduledDaysSum = roundHalf(totalScheduledDaysSum + scheduledDays);
+
+      return {
+        student: st,
+        grade: this.getStudentGrade(st),
+        ban: st.ban,
+        num: st.num,
+        studentId: st.studentId,
+        name: st.name,
+        pRemark: st.pRemark || '',
+        isWithdrawn: !this.isStudentEnrolledOnDate(st, todayStr),
+        confirmedDays,
+        scheduledDays,
+        totalDays,
+        annualTotalDays: basisDays,
+        remainingDays,
+        amHalfCount,
+        pmHalfCount,
+        fullDayCount,
+        statusFlag,
+        details
+      };
+    });
+
+    const excludedReasonsTop = Array.from(excludedReasonCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([reason, count]) => ({ reason, count }));
+
+    return {
+      availableGrades,
+      limitDays,
+      academicYear,
+      yearStart,
+      yearEnd,
+      isPartialPeriod,
+      startDate,
+      endDate,
+      todayStr,
+      includeWithdrawn,
+      ignoreReasonFilter,
+      summary: {
+        totalStudentsCount: rows.length,
+        currentEnrolledCount: currentEnrolledStudents.length,
+        withdrawnCount: withdrawnStudents.length,
+        totalWithWithdrawnCount: periodStudents.length,
+        applicantCount,
+        overLimitCount,
+        nearLimitCount,
+        totalDaysSum,
+        totalConfirmedDaysSum,
+        totalScheduledDaysSum,
+        loadedOverridesInPeriod,
+        candidateStudentCount,
+        excludedByReasonDateCount,
+        excludedByReasonStudentCount: excludedByReasonStudents.size,
+        excludedReasonsTop
+      },
+      rows
+    };
+  },
+
+  /**
+   * 미인정 결석 및 유급 기준 현황 집계
+   * - 학사일정 일수(기본 190일) / 3 버림 -> 허용 최대 결석일수 (예: 63일), +1일부터 유급 (예: 64일↑)
+   * - 미인정 결석(전일 불참) 일수 및 참고용 미인정 지각·조퇴·결과 횟수 집계
+   * - 유급까지 잔여일수 및 유급 위험 판정은 조회 기간이 1년 미만이어도 항상 해당 학년도 전체 누적 기준으로 계산
+   */
+  calculateUnexcusedAbsenceStats(allStudents, holidaysMap, overridesMap, options = {}) {
+    const startDate = String(options.startDate || '').trim() || '2026-03-01';
+    const endDate = String(options.endDate || '').trim() || '2027-02-28';
+    const { academicYear, yearStart, yearEnd } = this.getAcademicYearBounds(startDate);
+    const calcStart = startDate < yearStart ? startDate : yearStart;
+    const calcEnd = endDate > yearEnd ? endDate : yearEnd;
+    const isPartialPeriod = startDate > yearStart || endDate < yearEnd;
+
+    const academicDays = (Number(options.academicDays) > 0) ? Math.round(Number(options.academicDays)) : 190;
+    const allowedDays = Math.floor(academicDays / 3);
+    const retentionDays = allowedDays + 1;
+    const nearThreshold = Math.max(1, Math.floor(allowedDays * 0.8));
+    const todayStr = String(options.todayStr || this.getTodayInfo().dateStr || '').trim();
+    const includeWithdrawn = !!options.includeWithdrawn;
+
+    let loadedOverridesInPeriod = 0;
+    const candidateDatesByStudent = new Map();
+    const addCandidate = (studentId, dateStr) => {
+      if (!studentId || !dateStr || dateStr < calcStart || dateStr > calcEnd) return;
+      if (!candidateDatesByStudent.has(studentId)) {
+        candidateDatesByStudent.set(studentId, new Set());
+      }
+      candidateDatesByStudent.get(studentId).add(dateStr);
+    };
+
+    if (overridesMap instanceof Map) {
+      overridesMap.forEach((rec) => {
+        if (!rec || !rec.date) return;
+        const dStr = String(rec.date).trim();
+        if (dStr >= startDate && dStr <= endDate) {
+          loadedOverridesInPeriod += 1;
+        }
+        if (dStr >= calcStart && dStr <= calcEnd && this.isUnexcusedAttendanceStatus(rec.status)) {
+          const stId = String(rec.studentId || String(rec.key || '').split('_')[2] || '').trim();
+          addCandidate(stId, dStr);
+        }
+      });
+    }
+
+    const {
+      availableGrades,
+      periodStudents,
+      currentEnrolledStudents,
+      withdrawnStudents,
+      filteredStudents
+    } = this.filterEnrolledStudents(allStudents, {
+      grade: options.grade,
+      ban: options.ban,
+      startDate,
+      endDate,
+      todayStr,
+      includeWithdrawn
+    });
+
+    const studentsWithWeeklyUnexcused = filteredStudents.filter(st =>
+      st.weeklyAtt && Object.values(st.weeklyAtt).some(w => w && w.type && this.isUnexcusedAttendanceStatus(w.type))
+    );
+    if (studentsWithWeeklyUnexcused.length > 0 && calcStart <= calcEnd) {
+      const dayNames = ['일', '월', '화', '수', '목', '금', '토'];
+      const cur = new Date(`${calcStart}T00:00:00`);
+      const end = new Date(`${calcEnd}T00:00:00`);
+      if (!isNaN(cur.getTime()) && !isNaN(end.getTime())) {
+        while (cur <= end) {
+          const dow = dayNames[cur.getDay()];
+          if (dow !== '일' && dow !== '토') {
+            const yyyy = cur.getFullYear();
+            const mm = String(cur.getMonth() + 1).padStart(2, '0');
+            const dd = String(cur.getDate()).padStart(2, '0');
+            const dStr = `${yyyy}-${mm}-${dd}`;
+            studentsWithWeeklyUnexcused.forEach(st => {
+              if (this.isUnexcusedAttendanceStatus(st.weeklyAtt[dow]?.type)) {
+                addCandidate(st.studentId, dStr);
+              }
+            });
+          }
+          cur.setDate(cur.getDate() + 1);
+        }
+      }
+    }
+
+    const dayNames = ['일', '월', '화', '수', '목', '금', '토'];
+    let hasAbsenceCount = 0;
+    let retentionCount = 0;
+    let nearCount = 0;
+    let totalAbsenceDaysSum = 0;
+
+    const rows = filteredStudents.map(st => {
+      const dateSet = candidateDatesByStudent.get(st.studentId);
+      const sortedDates = dateSet ? Array.from(dateSet).sort() : [];
+
+      let absenceDays = 0;
+      let annualAbsenceDays = 0;
+      let confirmedDays = 0;
+      let scheduledDays = 0;
+      let lateCount = 0;
+      let earlyLeaveCount = 0;
+      let classSkippedCount = 0;
+      const details = [];
+
+      sortedDates.forEach(dateStr => {
+        const inQueryPeriod = dateStr >= startDate && dateStr <= endDate;
+        const inAcademicYear = dateStr >= yearStart && dateStr <= yearEnd;
+        if (!inQueryPeriod && !inAcademicYear) return;
+
+        const dObj = new Date(`${dateStr}T00:00:00`);
+        if (isNaN(dObj.getTime())) return;
+        const dowIdx = dObj.getDay();
+        if (dowIdx === 0 || dowIdx === 6) return;
+        if (this.isNonSchoolHoliday(holidaysMap, dateStr, this.getStudentGrade(st))) return;
+        if (!this.isStudentEnrolledOnDate(st, dateStr)) return;
+
+        const dayOfWeek = dayNames[dowIdx];
+        const analysis = this.analyzeDailyAttendance(st, dayOfWeek, dateStr, overridesMap, false, null, holidaysMap);
+        if (analysis.isNormal) return;
+
+        const unexcusedSessions = (analysis.sessions || []).filter(s => !s.isPresent && this.isUnexcusedAttendanceStatus(s.rawStatus));
+        if (unexcusedSessions.length === 0) return;
+
+        const isFuture = !!(todayStr && dateStr > todayStr);
+        const reason = this.getDailyReason(
+          st.studentId,
+          dateStr,
+          overridesMap,
+          null,
+          (raw) => this.isUnexcusedAttendanceStatus(raw)
+        ) || '';
+
+        if (analysis.isAbsence && this.isUnexcusedAttendanceStatus(analysis.absenceReason)) {
+          if (inAcademicYear) annualAbsenceDays += 1;
+          if (!inQueryPeriod) return;
+          absenceDays += 1;
+          if (isFuture) scheduledDays += 1;
+          else confirmedDays += 1;
+          details.push({
+            dateStr,
+            dayOfWeek,
+            kind: '미인정 결석',
+            periodsLabel: unexcusedSessions.map(s => String(s.period)).join(','),
+            reason: reason || '미인정 결석',
+            isFuture
+          });
+        } else if (inQueryPeriod) {
+          const kinds = [];
+          if (analysis.isLate && this.isUnexcusedAttendanceStatus(analysis.lateReason)) {
+            lateCount += 1;
+            kinds.push('지각');
+          }
+          if (analysis.isEarlyLeave && this.isUnexcusedAttendanceStatus(analysis.earlyLeaveReason)) {
+            earlyLeaveCount += 1;
+            kinds.push('조퇴');
+          }
+          if (analysis.isClassSkipped && this.isUnexcusedAttendanceStatus(analysis.skipReason)) {
+            classSkippedCount += 1;
+            kinds.push('결과');
+          }
+          if (kinds.length > 0) {
+            details.push({
+              dateStr,
+              dayOfWeek,
+              kind: `미인정 ${kinds.join('·')}`,
+              periodsLabel: unexcusedSessions.map(s => String(s.period)).join(','),
+              reason: reason || `미인정 ${kinds.join('·')}`,
+              isFuture
+            });
+          }
+        }
+      });
+
+      const basisAbsenceDays = isPartialPeriod ? annualAbsenceDays : absenceDays;
+      const remainingDays = allowedDays - basisAbsenceDays;
+      let statusFlag = 'none';
+      if (basisAbsenceDays >= retentionDays) statusFlag = 'over';
+      else if (basisAbsenceDays >= nearThreshold) statusFlag = 'near';
+      else if (absenceDays > 0 || annualAbsenceDays > 0 || lateCount + earlyLeaveCount + classSkippedCount > 0) statusFlag = 'normal';
+
+      if (absenceDays > 0) hasAbsenceCount += 1;
+      if (statusFlag === 'over') retentionCount += 1;
+      else if (statusFlag === 'near') nearCount += 1;
+      totalAbsenceDaysSum += absenceDays;
+
+      return {
+        student: st,
+        grade: this.getStudentGrade(st),
+        ban: st.ban,
+        num: st.num,
+        studentId: st.studentId,
+        name: st.name,
+        pRemark: st.pRemark || '',
+        isWithdrawn: !this.isStudentEnrolledOnDate(st, todayStr),
+        absenceDays,
+        annualAbsenceDays: basisAbsenceDays,
+        confirmedDays,
+        scheduledDays,
+        lateCount,
+        earlyLeaveCount,
+        classSkippedCount,
+        remainingDays,
+        statusFlag,
+        details
+      };
+    }).sort((a, b) =>
+      (Number(a.grade) - Number(b.grade)) ||
+      (Number(a.ban) - Number(b.ban)) ||
+      (Number(a.num) - Number(b.num))
+    );
+
+    return {
+      availableGrades,
+      academicDays,
+      academicYear,
+      yearStart,
+      yearEnd,
+      isPartialPeriod,
+      allowedDays,
+      retentionDays,
+      nearThreshold,
+      startDate,
+      endDate,
+      todayStr,
+      includeWithdrawn,
+      summary: {
+        totalStudentsCount: rows.length,
+        currentEnrolledCount: currentEnrolledStudents.length,
+        withdrawnCount: withdrawnStudents.length,
+        totalWithWithdrawnCount: periodStudents.length,
+        hasAbsenceCount,
+        retentionCount,
+        nearCount,
+        totalAbsenceDaysSum,
+        loadedOverridesInPeriod
+      },
+      rows
     };
   }
 };
