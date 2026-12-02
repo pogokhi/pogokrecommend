@@ -1,23 +1,23 @@
 <template>
   <div class="scatter-grid-wrapper select-none" :class="{ 'is-print-mode': isPrintMode }">
-    <!-- Top Numbers Axis (1 to 9) -->
+    <!-- Top Grade Band Axis (9등급제 & 5등급제 공통 등급대·비율 상단 표기) -->
     <div class="grid-header-row flex items-end">
       <!-- Left corner (above university names) -->
       <div class="univ-col-header shrink-0"></div>
 
-      <!-- Right axis numbers area (aligned with chart grid lines) -->
+      <!-- Right axis band labels (aligned with chart grid dividers) -->
       <div class="plot-header-area flex-1 relative">
-        <div 
-          v-for="num in [1, 2, 3, 4, 5, 6, 7, 8, 9]" 
-          :key="num"
-          class="axis-num-label"
+        <div
+          v-for="band in activeGradeBands"
+          :key="`band-${targetGradeSystem}-${band.grade}`"
+          class="axis-band-label"
           :class="{
-            'axis-num-first': num === 1,
-            'axis-num-last': num === 9
+            'axis-band-divider': band.grade < activeGradeBands.length,
+            'is-narrow-band': targetGradeSystem === '9' && (band.grade === 1 || band.grade === 9)
           }"
-          :style="{ left: `${((num - 1) / 8) * 100}%` }"
+          :style="{ left: `${band.startPct}%`, width: `${band.endPct - band.startPct}%` }"
         >
-          {{ num }}
+          <span>{{ band.label }}</span><span class="axis-band-ratio">({{ band.ratioText }})</span>
         </div>
       </div>
     </div>
@@ -54,22 +54,19 @@
 
       <!-- Right Column: 20 Chart Rows with Grid Lines & Markers -->
       <div class="chart-canvas-column flex-1 relative flex flex-col">
-        <!-- Background Vertical Grid Lines (1 ~ 9 and halves) -->
+        <!-- Background Vertical Grid Lines (등급 구간 경계선 + 중앙 보조선) -->
         <div class="grid-lines-overlay absolute inset-0 pointer-events-none">
-          <!-- Main integer vertical lines (1 to 9) -->
           <div
-            v-for="num in [1, 2, 3, 4, 5, 6, 7, 8, 9]"
-            :key="`vline-${num}`"
+            v-for="pct in activeGradeDividers"
+            :key="`vline-${targetGradeSystem}-${pct}`"
             class="v-line"
-            :style="{ left: `${((num - 1) / 8) * 100}%` }"
+            :style="{ left: `${pct}%` }"
           ></div>
-
-          <!-- Half lines (1.5, 2.5, ... 8.5) -->
           <div
-            v-for="half in [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5]"
-            :key="`half-${half}`"
+            v-for="mid in activeGradeMidpoints"
+            :key="`half-${targetGradeSystem}-${mid}`"
             class="v-line-half"
-            :style="{ left: `${((half - 1) / 8) * 100}%` }"
+            :style="{ left: `${mid}%` }"
           ></div>
         </div>
 
@@ -88,20 +85,33 @@
               class="marker-item"
               :class="[
                 pt.markerType === 'pass' ? 'pass-marker' : (pt.markerType === 'stage1' ? 'stage1-marker' : 'fail-marker'),
-                !isPrintMode ? 'cursor-pointer hover:z-20' : ''
+                !isPrintMode ? 'cursor-pointer hover:z-40' : ''
               ]"
               :style="{
-                left: `calc(${pt.leftPct}% + ${pt.pixelOffset}px)`
+                left: `calc(${pt.leftPct}% + ${pt.pixelOffset}px)`,
+                zIndex: pt.zIndex
               }"
               @mouseenter="handleMouseEnter(pt, $event)"
               @mouseleave="handleMouseLeave"
             >
               <!-- Final Pass: Blue Filled Circle ● -->
-              <span v-if="pt.markerType === 'pass'" class="dot-symbol pass-dot">●</span>
+              <span
+                v-if="pt.markerType === 'pass'"
+                class="dot-symbol pass-dot"
+                :style="pt.customColor ? { color: pt.customColor } : undefined"
+              >●</span>
               <!-- Stage 1 Pass (when enabled): Emerald Green Filled Triangle ▲ -->
-              <span v-else-if="pt.markerType === 'stage1'" class="triangle-symbol stage1-triangle">▲</span>
+              <span
+                v-else-if="pt.markerType === 'stage1'"
+                class="triangle-symbol stage1-triangle"
+                :style="pt.customColor ? { color: pt.customColor } : undefined"
+              >▲</span>
               <!-- Fail: Red/Coral Cross ✕ -->
-              <span v-else class="cross-symbol">✕</span>
+              <span
+                v-else
+                class="cross-symbol"
+                :style="pt.customColor ? { color: pt.customColor } : undefined"
+              >✕</span>
             </div>
           </template>
         </div>
@@ -113,6 +123,16 @@
 <script setup>
 import { computed } from 'vue'
 import { maskName } from '../../composables/useStatData'
+import {
+  NINE_GRADE_BANDS,
+  NINE_GRADE_DIVIDERS,
+  NINE_GRADE_MIDPOINTS,
+  FIVE_GRADE_BANDS,
+  FIVE_GRADE_DIVIDERS,
+  FIVE_GRADE_MIDPOINTS,
+  resolveScatterPointPosition,
+  getMultiYearMarkerColor
+} from '../../utils/gradeSystemConverter'
 
 const props = defineProps({
   universities: {
@@ -134,10 +154,32 @@ const props = defineProps({
   showStage1Pass: {
     type: Boolean,
     default: false
+  },
+  targetGradeSystem: {
+    type: String,
+    default: '9'
+  },
+  baseAcademicYear: {
+    type: String,
+    default: '2027'
+  },
+  isMultiYearCumulative: {
+    type: Boolean,
+    default: false
   }
 })
 
 const emit = defineEmits(['point-hover', 'univ-hover'])
+
+const activeGradeBands = computed(() =>
+  props.targetGradeSystem === '5' ? FIVE_GRADE_BANDS : NINE_GRADE_BANDS
+)
+const activeGradeDividers = computed(() =>
+  props.targetGradeSystem === '5' ? FIVE_GRADE_DIVIDERS : NINE_GRADE_DIVIDERS
+)
+const activeGradeMidpoints = computed(() =>
+  props.targetGradeSystem === '5' ? FIVE_GRADE_MIDPOINTS : NINE_GRADE_MIDPOINTS
+)
 
 // Always pad universities to exactly 20 rows to keep identical page proportions
 const paddedUniversities = computed(() => {
@@ -217,11 +259,12 @@ const rowPointsMap = computed(() => {
     const uName = (app.univName || '').trim()
     if (!activeUnivSet.has(uName)) continue
 
-    // Extract Grade
+    // Extract Grade & Resolve X Position for Target Grade System
     const rawGrade = app.allSubjectGrade || app.score9Grade || app.mainSubjectGrade
     if (rawGrade == null || isNaN(rawGrade)) continue
-    const grade = Number(rawGrade)
-    if (grade < 1.0 || grade > 9.0) continue
+    const appYear = String(app.academicYear || props.baseAcademicYear || '2027')
+    const pos = resolveScatterPointPosition(rawGrade, appYear, props.targetGradeSystem)
+    if (!pos) continue
 
     // Determine Stage 1 Pass & Final Pass / Fail
     const s1 = String(app.stage1 || '').trim()
@@ -254,14 +297,26 @@ const rowPointsMap = computed(() => {
 
     if (!map[uName]) map[uName] = []
 
-    // Calculate left percentage: 1.0 -> 0%, 9.0 -> 100%
-    const leftPct = ((grade - 1.0) / 8.0) * 100
+    const customColor = props.isMultiYearCumulative
+      ? getMultiYearMarkerColor(markerType, props.baseAcademicYear, appYear)
+      : null
+    const yearDiff = Math.max(0, Math.min(4, Number(props.baseAcademicYear) - Number(appYear)))
+    const basePriority = markerType === 'pass' ? 30 : (markerType === 'stage1' ? 20 : 10)
+    const zIndex = basePriority + (4 - yearDiff)
 
     map[uName].push({
-      id: app.id || `${uName}_${grade}_${Math.random()}`,
+      id: `${appYear}_${app.id || ''}_${uName}_${pos.rawGrade}_${map[uName].length}`,
       univName: uName,
-      grade,
-      leftPct,
+      academicYear: appYear,
+      grade: pos.displayGrade,
+      rawGrade: pos.rawGrade,
+      sourceSystem: pos.sourceSystem,
+      targetSystem: pos.targetSystem,
+      wasConverted: pos.wasConverted,
+      percentile: pos.percentile,
+      leftPct: pos.leftPct,
+      customColor,
+      zIndex,
       isPass,
       isStage1Pass,
       markerType,
@@ -284,11 +339,15 @@ const rowPointsMap = computed(() => {
   // Calculate micro-offset for identical / very close points on the same university row
   for (const uName of Object.keys(map)) {
     const list = map[uName]
-    // Sort primarily by grade, secondarily by marker precedence (pass -> stage1 -> fail)
+    // Sort primarily by axis position, secondarily by marker precedence (pass -> stage1 -> fail), then newer year first
     const markerOrder = { pass: 1, stage1: 2, fail: 3 }
-    list.sort((a, b) => a.grade - b.grade || ((markerOrder[a.markerType] || 3) - (markerOrder[b.markerType] || 3)))
+    list.sort((a, b) =>
+      a.leftPct - b.leftPct ||
+      ((markerOrder[a.markerType] || 3) - (markerOrder[b.markerType] || 3)) ||
+      (Number(b.academicYear) - Number(a.academicYear))
+    )
 
-    // Cluster points within 0.03 grade diff
+    // Cluster points within 0.25% horizontal diff (equivalent to ~0.02 grade on 9-grade axis)
     const clusters = []
     let currentCluster = []
 
@@ -298,7 +357,7 @@ const rowPointsMap = computed(() => {
         currentCluster.push(pt)
       } else {
         const prev = currentCluster[currentCluster.length - 1]
-        if (Math.abs(pt.grade - prev.grade) <= 0.02) {
+        if (Math.abs(pt.leftPct - prev.leftPct) <= 0.25) {
           currentCluster.push(pt)
         } else {
           clusters.push(currentCluster)
@@ -371,9 +430,9 @@ function handleUnivMouseLeave() {
   font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Pretendard", sans-serif;
 }
 
-/* Header Row with 1 ~ 9 Axis numbers */
+/* Header Row with Grade Band Labels */
 .grid-header-row {
-  height: 26px;
+  height: 28px;
   margin-bottom: 2px;
 }
 
@@ -386,22 +445,43 @@ function handleUnivMouseLeave() {
   overflow: visible;
 }
 
-.axis-num-label {
+.axis-band-label {
   position: absolute;
   bottom: 2px;
-  transform: translateX(-50%);
-  font-size: 11px;
-  font-weight: 700;
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  text-align: center;
+  font-size: 10.5px;
+  font-weight: 800;
   color: #1e293b;
-  line-height: 1;
+  line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  padding: 0 2px;
+  box-sizing: border-box;
 }
 
-.axis-num-label.axis-num-first {
-  transform: translateX(0%);
+.axis-band-label.is-narrow-band {
+  flex-direction: column;
+  align-items: center;
+  font-size: 9.5px;
+  line-height: 1.05;
+  padding: 0 1px;
 }
 
-.axis-num-label.axis-num-last {
-  transform: translateX(-100%);
+.axis-band-divider {
+  border-right: 1px solid #cbd5e1;
+}
+
+.axis-band-ratio {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.axis-band-label.is-narrow-band .axis-band-ratio {
+  font-size: 8.5px;
 }
 
 /* Outer Chart Box */
@@ -579,17 +659,17 @@ function handleUnivMouseLeave() {
     print-color-adjust: exact !important;
   }
   .pass-dot {
-    color: #1d4ed8 !important;
+    color: #1d4ed8;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
   .stage1-triangle {
-    color: #047857 !important;
+    color: #047857;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
   .cross-symbol {
-    color: #be123c !important;
+    color: #be123c;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
