@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, Users, Armchair, Map as MapIcon, List, AlertTriangle, ClipboardList, X, Search, LogOut, Ban, LogIn, Clock } from 'lucide-react';
+import { RefreshCw, Users, Armchair, Map as MapIcon, List, AlertTriangle, ClipboardList, X, Search, LogOut, Ban, LogIn, Clock, ShieldAlert } from 'lucide-react';
 import { format, subDays } from 'date-fns';
 import { ko } from 'date-fns/locale';
 import { supabase } from '../../lib/supabase';
@@ -87,6 +87,15 @@ function Sheet({ title, onClose, children }) {
     );
 }
 
+// 좌석 구역 색을 흰색(또는 검정)과 섞기 → 빈자리는 옅은 파스텔, 글씨는 같은 색 계열로 진하게
+function mixColor(hex, target, amount) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+    const base = m ? m[1] : 'F57C00';
+    const c = [0, 2, 4].map((i) => parseInt(base.slice(i, i + 2), 16));
+    const t = target === 'white' ? 255 : 0;
+    return `rgb(${c.map((v) => Math.round(v + (t - v) * amount)).join(',')})`;
+}
+
 // ── 좌석 지도 (화면 너비에 맞춰 축소) ─────────────────────────────
 function StaffSeatMap({ items, visitBySeat, onSeat }) {
     const boxRef = useRef(null);
@@ -128,23 +137,19 @@ function StaffSeatMap({ items, visitBySeat, onSeat }) {
                         );
                     }
                     const v = visitBySeat.get(s.id);
-                    const color = s.zone_color || '#5E5CE6';
+                    const color = s.zone_color || '#F57C00';
+                    // 사용 중: 구역 색 진하게 / 빈자리: 구역 색 옅은 파스텔 / 사용 금지: 흰색 + '(사용불가)'
                     const style = s.is_disabled
-                        ? { background: '#FFF1F0', color: '#C7C7CC', borderColor: '#FFC9C5' }
+                        ? { background: '#fff', color: '#AEAEB2', borderColor: '#E5E5EA' }
                         : v ? { background: color, color: '#fff', borderColor: color }
-                            : { background: '#fff', color: '#8E8E93', borderColor: '#E5E5EA' };
+                            : { background: mixColor(color, 'white', 0.82), color: mixColor(color, 'black', 0.35), borderColor: mixColor(color, 'white', 0.5) };
                     return (
                         <button key={s.id} type="button" onClick={() => onSeat(s, v)}
                             style={{ ...base, ...style, borderWidth: Math.max(1, 2 * scale), borderRadius: 8 * scale, fontSize: Math.max(8, 12 * scale) }}
                             className="relative overflow-hidden border-solid font-black flex flex-col items-center justify-center leading-tight hover:ring-2 hover:ring-ios-indigo/40">
                             <span className="opacity-80">{seatLabel(s)}</span>
                             {v && <span className="truncate max-w-full px-0.5" style={{ fontSize: Math.max(8, 13 * scale) }}>{v.student?.full_name || '?'}</span>}
-                            {s.is_disabled && (
-                                <svg className="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-                                    <line x1="14" y1="14" x2="86" y2="86" stroke="#FF3B30" strokeWidth="3" vectorEffect="non-scaling-stroke" />
-                                    <line x1="86" y1="14" x2="14" y2="86" stroke="#FF3B30" strokeWidth="3" vectorEffect="non-scaling-stroke" />
-                                </svg>
-                            )}
+                            {s.is_disabled && <span className="font-bold" style={{ fontSize: Math.max(7, 10 * scale) }}>(사용불가)</span>}
                         </button>
                     );
                 })}
@@ -161,6 +166,7 @@ export default function LivePresence({ mobile = false }) {
     const [openVisits, setOpenVisits] = useState([]);
     const [missed, setMissed] = useState([]);
     const [windows, setWindows] = useState([]);
+    const [strikes, setStrikes] = useState([]);   // 퇴실 누락 스트라이크 (지금 운영 기간)
     // 넓은 화면(PC): 좌석 지도 아래에 재실 학생 표를 함께 / 휴대폰: 목록과 지도를 탭으로
     const [wide, setWide] = useState(() => !mobile && window.innerWidth >= 768);
     useEffect(() => {
@@ -195,7 +201,7 @@ export default function LivePresence({ mobile = false }) {
     const loadLive = useCallback(async () => {
         if (!zoneId) return;
         const since = format(subDays(new Date(), 7), 'yyyy-MM-dd');
-        const [openRes, missedRes, winRes] = await Promise.all([
+        const [openRes, missedRes, winRes, strikeRes] = await Promise.all([
             supabase.from('visits')
                 .select('id, seat_id, check_in_at, check_in_source, note, student:profiles_student(id, full_name, username)')
                 .eq('zone_id', zoneId).eq('status', 'open').order('check_in_at', { ascending: true }),
@@ -204,7 +210,9 @@ export default function LivePresence({ mobile = false }) {
                 .eq('zone_id', zoneId).eq('status', 'no_checkout').gte('check_in_at', `${since}T00:00:00+09:00`)
                 .order('check_in_at', { ascending: false }),
             supabase.rpc('session_group_windows', { p_date: todayStr(), p_zone_id: zoneId }),
+            supabase.rpc('strike_overview'),
         ]);
+        setStrikes(strikeRes.error ? [] : (strikeRes.data || []));
         if (openRes.error) { setError(openRes.error.message); return; }
         setError('');
         setOpenVisits(openRes.data || []);
@@ -266,8 +274,21 @@ export default function LivePresence({ mobile = false }) {
             ? [{ id: 'map', label: `좌석 지도 · 재실 학생 ${openVisits.length}명`, icon: MapIcon }]
             : [{ id: 'list', label: `재실 목록 ${openVisits.length}`, icon: List }, { id: 'map', label: '좌석 지도', icon: MapIcon }]),
         { id: 'missed', label: `퇴실 누락 ${missed.length}`, icon: AlertTriangle, alert: missed.length > 0 },
+        { id: 'strike', label: `스트라이크 ${strikes.length}${strikes.some((x) => x.banned) ? ` · 제한 ${strikes.filter((x) => x.banned).length}` : ''}`, icon: ShieldAlert, alert: strikes.some((x) => x.banned) },
         { id: 'today', label: '오늘 기록', icon: ClipboardList },
     ];
+    const mdText = (d) => (d ? `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}` : '');
+    const releaseStrike = async (x) => {
+        const reason = window.prompt(`${x.student_name} 학생의 이용 제한(스트라이크 ${x.strikes}회)을 해제할까요?
+해제하면 이번 운영 기간 스트라이크를 0회부터 다시 셉니다.
+
+해제 사유를 입력하세요 (관리자만 가능):`);
+        if (!reason || !reason.trim()) return;
+        const { error: e } = await supabase.rpc('strike_release', { p_student_id: x.student_id, p_reason: reason.trim() });
+        if (e) return alert(e.message);
+        alert('해제했습니다.');
+        loadLive();
+    };
 
     return (
         <div className={`${mobile ? '' : 'bg-white rounded-t-[6px] h-full overflow-y-auto'} animate-spring-up`}>
@@ -340,7 +361,12 @@ export default function LivePresence({ mobile = false }) {
                         <div className="border border-gray-100 rounded-2xl p-2">
                             <StaffSeatMap items={items} visitBySeat={visitBySeat} onSeat={onSeat} />
                         </div>
-                        <p className="text-[11px] font-bold text-ios-gray">앉아 있는 좌석을 누르면 퇴실·무효 처리, 빈 좌석을 누르면 수동 입실할 수 있습니다.</p>
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-bold text-ios-gray">
+                            <span className="flex items-center gap-1"><i className="w-3.5 h-3.5 rounded inline-block bg-ios-indigo" />사용 중 (구역 색 진하게 + 학생 이름)</span>
+                            <span className="flex items-center gap-1"><i className="w-3.5 h-3.5 rounded inline-block border" style={{ background: mixColor('#F57C00', 'white', 0.82), borderColor: mixColor('#F57C00', 'white', 0.5) }} />빈자리 (구역 색 옅게)</span>
+                            <span className="flex items-center gap-1"><i className="w-3.5 h-3.5 rounded inline-block bg-white border border-gray-200" />사용불가</span>
+                            <span>· 앉은 좌석을 누르면 퇴실·무효 처리, 빈 좌석을 누르면 수동 입실</span>
+                        </div>
                     </div>
                 )}
 
@@ -444,6 +470,36 @@ export default function LivePresence({ mobile = false }) {
                                     </span>
                                 </span>
                                 <button onClick={() => setSheet({ kind: 'rescue', visit: v })} className="shrink-0 px-3 py-2 rounded-xl text-xs font-black text-white bg-[#1C1C1E]">퇴실 시각 입력</button>
+                            </div>
+                        ))}
+                    </div>
+                )}
+
+                {tab === 'strike' && (
+                    <div className="space-y-2">
+                        <p className="text-xs font-bold text-ios-gray leading-relaxed">
+                            이번 운영 기간에 <b className="text-red-600">퇴실 QR을 안 찍은 날</b>을 하루 1회로 셉니다. 3회째 날의 <b>다음 날부터 그 운영 기간이 끝날 때까지</b> QR 입실과 수동 입실이 막힙니다.
+                            '퇴실 누락' 탭에서 실제 퇴실 시각을 넣어 구제하면 그 날은 스트라이크에서 빠집니다. 이용 제한 해제는 관리자만 할 수 있습니다.
+                        </p>
+                        {strikes.length === 0 ? (
+                            <p className="text-sm font-bold text-ios-gray text-center py-8">이번 운영 기간에 스트라이크가 있는 학생이 없습니다.</p>
+                        ) : strikes.map((x) => (
+                            <div key={x.student_id} className={`flex items-center gap-3 rounded-2xl px-4 py-3 border ${x.banned ? 'bg-red-50 border-red-200' : 'bg-white border-gray-100'}`}>
+                                <span className={`w-12 h-12 shrink-0 rounded-xl flex flex-col items-center justify-center font-black ${x.banned ? 'bg-red-600 text-white' : x.strikes >= 2 ? 'bg-amber-100 text-amber-800' : 'bg-gray-100 text-ios-gray'}`}>
+                                    <span className="text-base leading-none">{x.strikes}</span><span className="text-[9px]">/3</span>
+                                </span>
+                                <span className="flex-1 min-w-0">
+                                    <span className="block text-base font-black text-[#1C1C1E] truncate">{x.student_name} <span className="text-xs text-ios-gray">{x.student_code}</span></span>
+                                    <span className="block text-xs font-bold text-ios-gray">누락한 날: {(x.strike_dates || []).map(mdText).join(', ')}</span>
+                                    {x.banned_from && (
+                                        <span className={`block text-xs font-black ${x.banned ? 'text-red-600' : 'text-amber-700'}`}>
+                                            {x.banned ? `이용 제한 중 (${mdText(x.period_end)}까지)` : `${mdText(x.banned_from)}부터 이용 제한 예정`}
+                                        </span>
+                                    )}
+                                </span>
+                                {x.strikes >= 3 && (
+                                    <button onClick={() => releaseStrike(x)} className="shrink-0 px-3 py-2 rounded-xl text-xs font-black text-white bg-[#1C1C1E]">제한 해제</button>
+                                )}
                             </div>
                         ))}
                     </div>
