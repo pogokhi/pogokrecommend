@@ -6,7 +6,8 @@ import KioskDeviceManager from './components/admin/KioskDeviceManager'
 import AttendanceStats from './components/admin/AttendanceStats'
 import DutyTeachers from './components/admin/DutyTeachers'
 import DutyAssign from './components/admin/DutyAssign'
-import SafetySupervision from './components/admin/SafetySupervision'
+import DutyRegister from './components/admin/DutyRegister'
+import DutyBoard from './components/admin/DutyBoard'
 import TeacherMobileView from './components/teacher/TeacherMobileView'
 import StudentPortal from './components/student/StudentPortal'
 import StudentManagement from './components/admin/StudentManagement'
@@ -251,14 +252,15 @@ function App() {
       items: [
         { id: 'attendance', label: '실시간 출석 현황', icon: Search, roles: ['admin', 'teacher'] },
         { id: 'attendance_print', label: '출석부 출력', icon: Printer, roles: ['admin', 'teacher'] },
-        { id: 'safety', label: '안전 관리/감독', icon: ShieldCheck, roles: ['admin', 'teacher'] },
       ]
     },
     {
       group: '감독 관리',
       items: [
+        { id: 'safety', label: '감독표', icon: ShieldCheck, roles: ['admin', 'teacher'] },
         { id: 'duty_teachers', label: '감독 교사 명단', icon: Users, roles: ['admin'] },
         { id: 'duty_assign', label: '감독 배정', icon: CalendarDays, roles: ['admin'] },
+        { id: 'duty_register', label: '감독 서명부', icon: Printer, roles: ['admin', 'teacher'] },
       ]
     },
     {
@@ -462,8 +464,9 @@ function App() {
                  adminSubTab === 'stats' ? <AttendanceStats /> :
                  adminSubTab === 'duty_teachers' ? <DutyTeachers /> :
                  adminSubTab === 'duty_assign' ? <DutyAssign /> :
+                 adminSubTab === 'duty_register' ? <DutyRegister /> :
                  adminSubTab === 'settings' ? <SystemSettings /> :
-                 <SafetySupervision />}
+                 <DutyBoard />}
               </div>
             </div>
           </div>
