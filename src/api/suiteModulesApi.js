@@ -153,6 +153,27 @@ export const DEFAULT_SUITE_MODULES = [
     simpleSecretAccessToken: ''
   },
   {
+    // 대입 합불 입력: 학생(모바일)·교사가 수시 지원 건의 합격/불합격을 입력. 데이터는 Supabase 서버 함수로만 처리
+    id: 'kcue_result',
+    name: '대입 합불 입력',
+    category: '진학 관리',
+    badge: '수시 결과 입력',
+    description: '원서 접수 기록(수험번호) 기준으로 지원한 대학·전형을 골라 1단계·최종 합격, 충원 순위, 등록 여부를 입력',
+    icon: 'Trophy',
+    colorTheme: 'rose',
+    isEnabled: false,
+    alwaysOpen: true,
+    startAt: '',
+    endAt: '',
+    sortOrder: 8,
+    targetRoles: ['student', 'teacher', 'admin'],
+    secretAccessEnabled: false,
+    secretAccessExpireDate: '',
+    secretAccessExpiresAt: null,
+    secretAccessDate: '',
+    secretAccessToken: ''
+  },
+  {
     // 꼼스카(ggomsca): 별도 React 앱(/sca/)으로 이동. 대문 제목은 extraConfig.cafeName (없으면 '꼼스카')
     id: 'sca',
     name: '학교 스터디카페',
@@ -206,6 +227,7 @@ export const MODULE_ROUTE_MAP = {
   rural: '/rural',
   junior_college: '/junior-college',
   exam_intent: '/exam-intent-manage',
+  kcue_result: '/kcue-result-entry',
   principal: '/admin'
 }
 
@@ -218,6 +240,7 @@ export const MODULE_CODE_MAP = {
   rural: 'ru',
   junior_college: 'jc',
   exam_intent: 'ei',
+  kcue_result: 'kr',
   principal: 'pr'
 }
 
@@ -229,6 +252,7 @@ export const CODE_TO_MODULE_MAP = {
   ru: 'rural',
   jc: 'junior_college',
   ei: 'exam_intent',
+  kr: 'kcue_result',
   pr: 'principal'
 }
 
@@ -562,6 +586,7 @@ export function getModuleIdByPath(path) {
   if (cleanPath === '/rollbook') return 'rollbook'
   if (cleanPath === '/rural') return 'rural'
   if (cleanPath === '/junior-college') return 'junior_college'
+  if (cleanPath === '/kcue-result' || cleanPath === '/kcue-result-manage' || cleanPath === '/kcue-result-entry') return 'kcue_result'
   if (cleanPath === '/exam-intent' || cleanPath === '/exam-intent-manage') return 'exam_intent'
   if (cleanPath === '/admin' || cleanPath === '/teacher' || cleanPath === '/student') return 'principal'
   if (cleanPath.startsWith('/guest/')) {
@@ -632,6 +657,39 @@ export async function getOrGenerateModuleSecretUrl(module, customExpireDate = nu
   const cleanRoute = route.startsWith('/') ? route.slice(1) : route
   const origin = typeof window !== 'undefined' ? window.location.origin : ''
   return `${origin}${normalizedBase}${cleanRoute}?sec=${token}`
+}
+
+/**
+ * 통계(stat / stat_simple) Secret 링크 토큰을 Supabase 서버에 등록·회수한다.
+ * - 링크 주소(토큰)는 그대로. 서버에는 토큰 해시와 만료일만 저장된다.
+ * - 서버에 등록된 토큰이어야 Supabase 출처 통계(합불 입력 반영)를 게스트가 볼 수 있다.
+ * - 합불 허용 목록(kcue_private.staff)에 없는 계정이면 조용히 무시된다.
+ */
+export async function syncKcueGuestLinks(modulesList) {
+  if (!supabase || !Array.isArray(modulesList)) return
+  const stat = modulesList.find(m => m && m.id === 'stat')
+  if (!stat) return
+  const links = [
+    { module: 'stat', enabled: !!stat.secretAccessEnabled, token: stat.secretAccessToken },
+    { module: 'stat_simple', enabled: !!stat.simpleSecretAccessEnabled, token: stat.simpleSecretAccessToken }
+  ]
+  for (const l of links) {
+    try {
+      let check = null
+      if (l.enabled && l.token) check = await verifySecretAccessToken(l.token, l.module)
+      if (check && check.valid && check.expiresAt) {
+        await supabase.rpc('kcue_guest_link_register', {
+          p_module: l.module,
+          p_token: l.token,
+          p_expires_at: new Date(Number(check.expiresAt)).toISOString()
+        })
+      } else {
+        await supabase.rpc('kcue_guest_link_revoke_module', { p_module: l.module })
+      }
+    } catch (e) {
+      console.warn('[syncKcueGuestLinks]', l.module, e)
+    }
+  }
 }
 
 let _cachedModulesList = null
@@ -968,6 +1026,9 @@ export async function saveSuiteModules(modulesList) {
   } catch (cfgErr) {
     console.warn('Failed to save to config table fallback:', cfgErr)
   }
+
+  // 통계 Secret 링크를 서버에도 반영 (켜짐 → 등록, 꺼짐/만료 → 회수)
+  syncKcueGuestLinks(modulesList).catch(() => {})
 
   return { success: true, dbSaved }
 }

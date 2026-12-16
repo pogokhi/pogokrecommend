@@ -1,9 +1,10 @@
-import { ref, computed, reactive } from 'vue'
+import { ref, computed, reactive, shallowReactive, markRaw } from 'vue'
 import { useAuthStore } from '../../stores/auth'
 import rawAppsData from '../data/applications.json'
 export { rawAppsData }
 import { SENIOR_BENCHMARK_APPLICATIONS } from '../data/seniorBenchmarkApplications.js'
 import { MULTI_YEAR_STATS, computeYearMultiYearStats } from '../data/multiYearStats.js'
+import { onlyEntered, inputRateOf } from '../utils/passRate.js'
 import { 
   getKcueSheetId,
   extractSheetId, 
@@ -43,14 +44,11 @@ import {
 /**
  * 대입 학년도 자동 계산 규칙:
  * 오늘 날짜가 3월 1일 ~ 이듬해 2월 말일이면 다음 연도 대입학년도로 계산 (최소 2027학년도 보장)
- * 예: 2026년 3월 1일 ~ 2027년 2월 28일 -> '2027'학년도 대입
+ * 예: 2026년 3월 1일 ~ 2027년 2월 28일 -> '2027'학년도 대입, 2027년 3월 1일 00:00(한국시간)부터 '2028'
+ * (기기 시간대와 무관하게 한국시간 기준으로 전환)
  */
-export function getCurrentAcademicYear(date = new Date()) {
-  const y = date.getFullYear()
-  const m = date.getMonth() + 1 // 1 ~ 12
-  const calc = m >= 3 ? y + 1 : y
-  return String(Math.max(calc, 2027))
-}
+import { getCurrentAcademicYear } from '../../utils/academicYear.js'
+export { getCurrentAcademicYear }
 
 /**
  * 특정 학년의 대입 학년도 계산:
@@ -568,6 +566,10 @@ const reactiveMultiYearStats = reactive(JSON.parse(JSON.stringify(MULTI_YEAR_STA
 const LOCAL_STORAGE_MULTI_YEAR_KEY = 'pcm_multi_year_custom_stats_v3'
 const SUPABASE_MULTI_YEAR_CONFIG_KEY = 'multi_year_custom_stats_v3'
 
+// 5개년 추이: 연도별 수시 원자료(행) 보관 → 상단 드롭다운 필터(학급·계열·전형·세부전형·지역)로 즉석 재집계
+//  (저장된 요약 통계는 필터를 모르므로, 원자료가 있는 연도는 원자료로 다시 계산한다)
+const multiYearRawRows = shallowReactive({ '2027': markRaw(rawAppsData) })
+
 function applyMultiYearMerge(parsed) {
   if (!parsed || typeof parsed !== 'object') return
   if (parsed.byYear) {
@@ -841,14 +843,22 @@ export async function compileComprehensiveStatPayload(academicYear) {
   const sName = (schoolName.value && schoolName.value !== '우리학교') ? schoolName.value : '우리고등학교'
 
   // 1. 해당 학년도 applications 데이터 가져오기
-  const apps = await getApplicationsForAcademicYear(yr)
+  const allApps = await getApplicationsForAcademicYear(yr)
+  // 합격률은 합불이 입력된 지원만으로 계산 (미입력 제외)
+  const apps = onlyEntered(allApps)
 
   // 2. 수시 지원 통계 요약 집계
-  const totalApps = apps.length
-  const isPass = (a) => String(a.result || a.passStatus || '').includes('합격')
+  const totalApps = allApps.length
+  const enteredApps = apps.length
+  const inputRate = inputRateOf(allApps)
+  const isPass = (a) => {
+    const final = String(a.finalStage || a.result || a.passStatus || '').trim()
+    if (final.includes('불합')) return false
+    return final.includes('합격') || final.includes('충원') || final.includes('최초') || String(a.registerStatus || '').trim() === 'Y'
+  }
   const passedApps = apps.filter(isPass)
   const totalPassed = passedApps.length
-  const overallPassRate = totalApps > 0 ? Number(((totalPassed / totalApps) * 100).toFixed(1)) : 0
+  const overallPassRate = enteredApps > 0 ? Number(((totalPassed / enteredApps) * 100).toFixed(1)) : 0
 
   // 전형유형별 (교과 vs 종합)
   const gyogwaApps = apps.filter(a => String(a.admissionType || '').includes('교과'))
@@ -888,7 +898,7 @@ export async function compileComprehensiveStatPayload(academicYear) {
 
   const groupStats = {
     ALL: {
-      total: totalApps,
+      total: enteredApps,
       passed: totalPassed,
       passRate: overallPassRate,
       gyogwaRate,
@@ -934,7 +944,7 @@ export async function compileComprehensiveStatPayload(academicYear) {
   ]
   const bandStats = {
     ALL: {
-      total: totalApps,
+      total: enteredApps,
       passed: totalPassed,
       passRate: overallPassRate,
       gyogwaRate,
@@ -1010,6 +1020,8 @@ export async function compileComprehensiveStatPayload(academicYear) {
     schoolName: sName,
     summary: {
       totalApps,
+      enteredApps,
+      inputRate,
       totalPassed,
       overallPassRate,
       gyogwa: { total: gyogwaApps.length, passed: gyogwaPassed, passRate: gyogwaRate },
@@ -1194,6 +1206,9 @@ async function generateMultiYearStatsForYear(year, forceReload = true) {
     throw new Error(`'${tabName}' 탭에서 유효한 수시 지원 원자료를 찾을 수 없습니다. (데이터 비어있음)`)
   }
 
+  // 필터별 재집계를 위해 원자료 보관 (화면 밖 저장 없음: 메모리에만)
+  multiYearRawRows[strYear] = markRaw(rows)
+
   // 4. 통계 계산
   const totalStudents = basicSchoolStats.value?.[strYear]?.totalStudents || null
   const computedStats = computeYearMultiYearStats(strYear, rows, totalStudents)
@@ -1286,6 +1301,105 @@ const selectedType = ref('ALL') // ALL, 교과, 종합, 실기, 논술
 const selectedMajorType = ref('ALL') // ALL, 일반학생, GROUP_RURAL, GROUP_OPP_NON_RURAL, or specific admissionMajorType
 const selectedRegion = ref('ALL') // ALL, METRO, NON_METRO, or specific region
 const searchKeyword = ref('')
+
+// 상단 드롭다운 필터(학급·계열·전형·세부전형·지역) 판정 — 범위(수시/정시)·검색어는 제외
+//  현재 학년도 화면(filteredApplications)과 5개년 추이 재집계가 같은 규칙을 쓰도록 한 곳에 둔다.
+function matchesDropdownFilters(app) {
+  // Class filter
+  if (selectedClass.value === 'ENROLLED') {
+    if (app.isGraduate || app.classNum === '졸업생') return false
+  } else if (selectedClass.value === '졸업생' || selectedClass.value === 'GRADUATE') {
+    if (!app.isGraduate && app.classNum !== '졸업생') return false
+  } else if (selectedClass.value !== 'ALL') {
+    if (String(app.classNum) !== String(selectedClass.value)) return false
+  }
+  // Field filter
+  if (selectedField.value !== 'ALL' && app.field !== selectedField.value) return false
+  // Admission type filter
+  if (selectedType.value !== 'ALL') {
+    if (!String(app.admissionType || '').includes(selectedType.value)) return false
+  }
+  // Major Type (전형명(대) - 대교협 구글시트 J열) filter
+  if (selectedMajorType.value !== 'ALL') {
+    if (selectedMajorType.value === 'GROUP_RURAL') {
+      // 농어촌 (기회균형 및 고른기회 포함)
+      if (!app.isRural && !app.admissionMajorType?.includes('농어촌') && !app.admissionDetailType?.includes('농어촌')) return false
+    } else if (selectedMajorType.value === 'GROUP_OPP_NON_RURAL') {
+      // 농어촌 외 기회균형 및 고른기회
+      const isRuralApp = app.isRural || app.admissionMajorType?.includes('농어촌') || app.admissionDetailType?.includes('농어촌')
+      const isOppApp = app.isOpportunity ||
+        app.admissionMajorType?.includes('기회균형') ||
+        app.admissionMajorType?.includes('고른기회') ||
+        app.admissionMajorType?.includes('사회배려') ||
+        app.admissionMajorType?.includes('수급자')
+      if (isRuralApp || !isOppApp) return false
+    } else if (selectedMajorType.value === 'GROUP_REC') {
+      // 지역균형/학교장추천
+      if (!app.isRecommendation && app.admissionMajorType !== '지역균형선발' && !app.admissionMajorType?.includes('추천')) return false
+    } else if (app.admissionMajorType !== selectedMajorType.value) {
+      return false
+    }
+  }
+  // Region filter
+  if (selectedRegion.value === 'METRO') {
+    if (!app.isMetro) return false
+  } else if (selectedRegion.value === 'NON_METRO') {
+    if (app.isMetro) return false
+  } else if (selectedRegion.value !== 'ALL') {
+    if (app.region !== selectedRegion.value) return false
+  }
+  return true
+}
+
+const isDropdownFilterActive = computed(() =>
+  selectedClass.value !== 'ALL' || selectedField.value !== 'ALL' || selectedType.value !== 'ALL' ||
+  selectedMajorType.value !== 'ALL' || selectedRegion.value !== 'ALL'
+)
+
+// 5개년 추이: 원자료가 있는 연도는 현재 필터로 재집계, 없는 연도는 저장된 요약(필터 미반영) 사용
+const filteredMultiYear = computed(() => {
+  const scope = selectedScope.value
+  const byYear = {}
+  const targetSummary = {}
+  const unfilteredYears = []
+  for (const y of reactiveMultiYearStats.years) {
+    const stored = reactiveMultiYearStats.byYear[y]
+    const rows = multiYearRawRows[y]
+    if (!rows || rows.length === 0) {
+      byYear[y] = stored
+      if (stored?.hasData) unfilteredYears.push(y)
+      continue
+    }
+    const picked = rows.filter(app => {
+      // 5개년 추이는 수시 원자료 기준: 범위가 4년제/전문대로 좁혀져 있으면 그 구분만 반영
+      const isCollege = app.schoolType === '전문대'
+      if ((scope === 'SUSI_UNIV' || scope === 'JUNGSI_UNIV') && isCollege) return false
+      if ((scope === 'SUSI_COLLEGE' || scope === 'JUNGSI_COLLEGE') && !isCollege) return false
+      return matchesDropdownFilters(app)
+    })
+    // 재학생 수 분모: 전체·재학생일 때만 의미 있음 (특정 반·졸업생은 연도별 인원을 알 수 없어 비율 미표시)
+    const cls = selectedClass.value
+    const baseTotal = basicSchoolStats.value?.[y]?.totalStudents || stored?.totalStudents || null
+    const totalStudents = (cls === 'ALL' || cls === 'ENROLLED') ? baseTotal : null
+    const computedStats = picked.length > 0
+      ? computeYearMultiYearStats(y, picked, totalStudents)
+      : { year: Number(y), academicYear: `${y}학년도`, hasData: true, totalStudents, applicantStudents: 0, applicantRate: totalStudents ? 0 : null, totalApplications: 0 }
+    byYear[y] = { ...(stored || {}), ...computedStats, totalStudents }
+    if (computedStats.targetUnivSummary) targetSummary[y] = computedStats.targetUnivSummary
+    else targetSummary[y] = null
+  }
+  const targetUnivComparison = reactiveMultiYearStats.targetUnivComparison.map(t => {
+    const data = { ...t.data }
+    const avgGrade = { ...t.avgGrade }
+    for (const y of Object.keys(targetSummary)) {
+      const s = targetSummary[y]?.[t.groupName]
+      data[y] = s ? s.count : 0
+      avgGrade[y] = s ? s.avgGrade : null
+    }
+    return { ...t, data, avgGrade }
+  })
+  return { byYear, targetUnivComparison, unfilteredYears }
+})
 
 export {
   MASK_MODES,
@@ -1382,82 +1496,46 @@ export function useStatData() {
   }
 
   // Filtered applications
+  // Scope filter (모집시기 및 대학구분)
+  const isInSelectedScope = (app) => {
+    const p = app.period ? String(app.period).trim() : ''
+    const isJungsi = p.includes('정시') || p.includes('추가')
+    const isSusi = !isJungsi // 정시/추가가 아니면 수시 탭 데이터이므로 기본 수시로 판정 (수시, 수시1차, 수시2차 포함)
+    const isCollege = app.schoolType === '전문대'
+
+    if (selectedScope.value === 'SUSI_ALL') return isSusi
+    if (selectedScope.value === 'JUNGSI_ALL') return isJungsi
+    if (selectedScope.value === 'SUSI_UNIV') return isSusi && !isCollege
+    if (selectedScope.value === 'JUNGSI_UNIV') return isJungsi && !isCollege
+    if (selectedScope.value === 'SUSI_COLLEGE') return isSusi && isCollege
+    if (selectedScope.value === 'JUNGSI_COLLEGE') return isJungsi && isCollege
+    return true
+  }
+
+  const isGraduateApp = (app) => app.isGraduate || app.classNum === '졸업생'
+
+  // 현재 범위(수시/정시·4년제/전문대)에 지원한 졸업생 수 (재학생+졸업생 선택 시 대상 인원에 더함)
+  const scopeGraduateCount = computed(() => {
+    const keys = new Set()
+    for (const app of applications.value || []) {
+      if (isGraduateApp(app) && isInSelectedScope(app)) keys.add(app.studentKey)
+    }
+    return keys.size
+  })
+
+  // 현재 범위(수시/정시·4년제/전문대)의 전체 지원 건수 — '선택: n/전체건' 의 분모
+  //  (불러온 자료에는 다른 범위(예: 전문대)도 섞여 있으므로 범위 밖 건은 분모에서 뺌)
+  const scopeApplicationCount = computed(() => {
+    let n = 0
+    for (const app of applications.value || []) if (isInSelectedScope(app)) n++
+    return n
+  })
+
   const filteredApplications = computed(() => {
     return applications.value.filter(app => {
-      // Scope filter (모집시기 및 대학구분)
-      const p = app.period ? String(app.period).trim() : ''
-      const isJungsi = p.includes('정시') || p.includes('추가')
-      const isSusi = !isJungsi // 정시/추가가 아니면 수시 탭 데이터이므로 기본 수시로 판정 (수시, 수시1차, 수시2차 포함)
-      const isCollege = app.schoolType === '전문대'
+      if (!isInSelectedScope(app)) return false
 
-      if (selectedScope.value === 'SUSI_ALL') {
-        if (!isSusi) return false
-      } else if (selectedScope.value === 'JUNGSI_ALL') {
-        if (!isJungsi) return false
-      } else if (selectedScope.value === 'SUSI_UNIV') {
-        if (!isSusi || isCollege) return false
-      } else if (selectedScope.value === 'JUNGSI_UNIV') {
-        if (!isJungsi || isCollege) return false
-      } else if (selectedScope.value === 'SUSI_COLLEGE') {
-        if (!isSusi || !isCollege) return false
-      } else if (selectedScope.value === 'JUNGSI_COLLEGE') {
-        if (!isJungsi || !isCollege) return false
-      }
-
-      // Class filter
-      if (selectedClass.value === 'ENROLLED') {
-        if (app.isGraduate || app.classNum === '졸업생') return false
-      } else if (selectedClass.value === '졸업생' || selectedClass.value === 'GRADUATE') {
-        if (!app.isGraduate && app.classNum !== '졸업생') return false
-      } else if (selectedClass.value !== 'ALL') {
-        if (String(app.classNum) !== String(selectedClass.value)) return false
-      }
-      // Field filter
-      if (selectedField.value !== 'ALL' && app.field !== selectedField.value) {
-        return false
-      }
-      // Admission type filter
-      if (selectedType.value !== 'ALL') {
-        if (!app.admissionType.includes(selectedType.value)) return false
-      }
-      // Major Type (전형명(대) - 대교협 구글시트 J열) filter
-      if (selectedMajorType.value !== 'ALL') {
-        if (selectedMajorType.value === 'GROUP_RURAL') {
-          // 농어촌 (기회균형 및 고른기회 포함)
-          if (!app.isRural && !app.admissionMajorType?.includes('농어촌') && !app.admissionDetailType?.includes('농어촌')) {
-            return false
-          }
-        } else if (selectedMajorType.value === 'GROUP_OPP_NON_RURAL') {
-          // 농어촌 외 기회균형 및 고른기회
-          const isRuralApp = app.isRural || app.admissionMajorType?.includes('농어촌') || app.admissionDetailType?.includes('농어촌')
-          const isOppApp = app.isOpportunity || 
-            app.admissionMajorType?.includes('기회균형') || 
-            app.admissionMajorType?.includes('고른기회') || 
-            app.admissionMajorType?.includes('사회배려') ||
-            app.admissionMajorType?.includes('수급자')
-          if (isRuralApp || !isOppApp) {
-            return false
-          }
-        } else if (selectedMajorType.value === 'GROUP_REC') {
-          // 지역균형/학교장추천
-          if (!app.isRecommendation && app.admissionMajorType !== '지역균형선발' && !app.admissionMajorType?.includes('추천')) {
-            return false
-          }
-        } else {
-          // Exact match with admissionMajorType
-          if (app.admissionMajorType !== selectedMajorType.value) {
-            return false
-          }
-        }
-      }
-      // Region filter
-      if (selectedRegion.value === 'METRO') {
-        if (!app.isMetro) return false
-      } else if (selectedRegion.value === 'NON_METRO') {
-        if (app.isMetro) return false
-      } else if (selectedRegion.value !== 'ALL') {
-        if (app.region !== selectedRegion.value) return false
-      }
+      if (!matchesDropdownFilters(app)) return false
       // Search keyword
       if (searchKeyword.value.trim()) {
         const kw = searchKeyword.value.trim().toLowerCase()
@@ -1478,12 +1556,20 @@ export function useStatData() {
     if (selectedClass.value === '졸업생' || selectedClass.value === 'GRADUATE') {
       return currentStats.value.totalStudents
     }
-    // 구글 시트 '기본통계' 탭의 3학년 학생 수 우선 사용
+    const enrolled = currentEnrolledTotal.value
+    if (selectedClass.value === 'ALL') {
+      return enrolled + scopeGraduateCount.value
+    }
+    return enrolled
+  })
+
+  // 3학년 재학생 총원: 구글 시트 '기본통계' 탭의 3학년 학생 수 우선 사용
+  const currentEnrolledTotal = computed(() => {
     const basic = basicSchoolStats.value?.[selectedAcademicYear.value]
     if (basic && basic.totalStudents) {
-      return basic.totalStudents
+      return Number(basic.totalStudents)
     }
-    return officialStats.value?.totalStudents || 334
+    return Number(officialStats.value?.totalStudents) || 334
   })
 
   // Dynamic label for enrolled card
@@ -1497,6 +1583,9 @@ export function useStatData() {
     }
     if (selectedClass.value === '졸업생' || selectedClass.value === 'GRADUATE') {
       return '졸업생 지원자'
+    }
+    if (selectedClass.value === 'ALL' && scopeGraduateCount.value > 0) {
+      return '재학생+졸업생'
     }
     return '3학년 재학생'
   })
@@ -1525,6 +1614,9 @@ export function useStatData() {
     }
     if (selectedClass.value === '졸업생' || selectedClass.value === 'GRADUATE') {
       return '수시 지원 졸업생 총원'
+    }
+    if (selectedClass.value === 'ALL' && scopeGraduateCount.value > 0) {
+      return `3학년 ${currentEnrolledTotal.value}명 + 지원 졸업생 ${scopeGraduateCount.value}명`
     }
     return `${sName} 3학년 총원`
   })
@@ -1898,6 +1990,7 @@ export function useStatData() {
     MASK_MODES,
     isPrivacyMasked,
     filteredApplications,
+    scopeApplicationCount,
     currentStats,
     currentTargetTotalStudents,
     enrolledLabel,
@@ -1930,6 +2023,8 @@ export function useStatData() {
     yearDataError,
     reloadCurrentYear: () => applyYearAndScope(selectedAcademicYear.value, selectedScope.value, true),
     multiYearStats: reactiveMultiYearStats,
+    filteredMultiYear,
+    isDropdownFilterActive,
     generateMultiYearStatsForYear,
     resetMultiYearStatsForYear,
     syncAllAvailableSheetYears,

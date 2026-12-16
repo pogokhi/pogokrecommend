@@ -459,6 +459,34 @@
               ⚠️ <strong>시트 ID 구분 필수:</strong> 배포용 암호화 시트 ID(<code>1U5Vnx...</code>)가 아니라, <strong>원본 대교협/모의고사 성적 시트 ID(<code>1hkgi-WKdbh_cIK1Ctzv3BBxqKLe50DCKAT8cmT9wbWg</code>)</strong>를 등록하셔야 모의고사 성적 원자료가 올바른 원본 시트의 [2027모의결과] 탭에 적재됩니다.
             </p>
 
+            <!-- 수시 통계 데이터 출처 (구글 시트 / Supabase) -->
+            <div class="pt-2.5 border-t border-slate-200/80 dark:border-slate-800 space-y-2">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span class="text-[11.5px] font-bold text-rose-700 dark:text-rose-400 flex items-center gap-1">
+                  <span>🗄️</span>
+                  <span>수시 통계 데이터 출처</span>
+                </span>
+                <div class="inline-flex p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800">
+                  <button
+                    v-for="opt in [{ v: 'sheet', t: '구글 시트 (기존)' }, { v: 'supabase', t: 'Supabase (합불 입력 반영)' }]"
+                    :key="opt.v"
+                    type="button"
+                    :disabled="kcueStatSourceSaving"
+                    @click="changeKcueStatSource(opt.v)"
+                    :class="[
+                      'px-3 py-1.5 rounded-md text-[11px] font-bold transition-all cursor-pointer',
+                      kcueStatSource === opt.v ? 'bg-white dark:bg-slate-700 text-rose-700 dark:text-rose-300 shadow-sm' : 'text-slate-500'
+                    ]"
+                  >{{ opt.t }}</button>
+                </div>
+              </div>
+              <p class="text-[11px] text-slate-500 m-0 leading-relaxed">
+                <strong>Supabase</strong>를 고르면 꼼스탯의 수시 통계(올해·지난 학년도)를 Supabase에서 읽습니다. 학생·교사가 입력한 합불, 전문대·졸업생 지원이 반영되며
+                Secret 링크(학교 관리자·합격자 간단 통계)에도 적용됩니다. Supabase에서 읽지 못하면 자동으로 구글 시트를 사용합니다.
+                모의고사·수능최저 등 나머지 자료는 계속 구글 시트에서 읽습니다.
+              </p>
+            </div>
+
             <!-- 모의고사 성적 실시간 쓰기 연동용 GAS Web App URL (선택사항) -->
             <div class="pt-2.5 border-t border-slate-200/80 dark:border-slate-800 space-y-1.5">
               <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
@@ -816,12 +844,16 @@
             <span>✨ 대입통계시스템 전체 AI 심층 분석 일괄 생성·갱신</span>
           </h2>
           <div class="flex items-center gap-2">
-            <span v-if="comprehensiveAiReportState?.analyzedAt" class="text-[11px] font-bold text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/40 px-2.5 py-0.5 rounded-full border border-purple-200 dark:border-purple-800 flex items-center gap-1">
+            <span v-if="comprehensiveAiReportState?.analyzedAt && aiIncompleteSectionLabels.length > 0" class="text-[11px] font-bold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-0.5 rounded-full border border-amber-200 dark:border-amber-800 flex items-center gap-1" :title="'이번 사이클 남은 주제: ' + aiIncompleteSectionLabels.join(', ') + ' (버튼을 누르면 이어서 진행)'">
+              <span>⏸️</span>
+              <span>사이클 진행 중 {{ COMPREHENSIVE_AI_SECTIONS.length - aiIncompleteSectionLabels.length }}/{{ COMPREHENSIVE_AI_SECTIONS.length }} · {{ aiIncompleteSectionLabels[0] }}부터 이어서 ({{ comprehensiveAiReportState.analyzedAt }} 갱신)</span>
+            </span>
+            <span v-else-if="comprehensiveAiReportState?.analyzedAt" class="text-[11px] font-bold text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/40 px-2.5 py-0.5 rounded-full border border-purple-200 dark:border-purple-800 flex items-center gap-1">
               <span>✨</span>
               <span>AI 분석 완료 ({{ comprehensiveAiReportState.analyzedAt }} 갱신)</span>
             </span>
-            <span v-else class="text-[11px] font-bold text-slate-400 bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 rounded-full">
-              미생성 (동적 알고리즘 진단 모드)
+            <span v-else class="text-[11px] font-bold text-slate-400 bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 rounded-full" title="저장된 AI 분석이 없어, 각 화면에는 실제 데이터로 자동 계산한 진단 문구가 표시되고 있습니다.">
+              AI 분석 미생성 (자동 진단 문구 표시 중)
             </span>
           </div>
         </div>
@@ -859,7 +891,7 @@
               >
                 <span v-if="isGeneratingAllAi" class="animate-spin text-sm">🔄</span>
                 <span v-else>✨</span>
-                <span>{{ isGeneratingAllAi ? (allAiProgressMessage || '전체 통계 AI 심층 분석 중… (약 5~10초 소요)') : (comprehensiveAiReportState ? '✨ 전체 대입통계 AI 분석 재갱신' : '✨ 전체 대입통계 AI 심층 분석 실행 및 DB 저장') }}</span>
+                <span>{{ isGeneratingAllAi ? (allAiProgressMessage || '전체 통계 AI 심층 분석 중… (6개 주제를 하나씩 생성·저장)') : (aiIncompleteSectionLabels.length > 0 ? `▶ ${aiIncompleteSectionLabels[0]}부터 이어서 진행` : (comprehensiveAiReportState ? '✨ 전체 대입통계 AI 분석 재갱신' : '✨ 전체 대입통계 AI 심층 분석 실행 및 DB 저장')) }}</span>
               </button>
             </div>
           </div>
@@ -1146,7 +1178,7 @@
                   <div class="flex items-center gap-1.5 min-w-0 flex-wrap">
                     <span class="text-sm">🔑</span>
                     <span class="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">
-                      학교 관리자 Secret 접속경로
+                      {{ m.id === 'kcue_result' ? '학생 합불 입력 Secret 접속경로' : '학교 관리자 Secret 접속경로' }}
                     </span>
                     <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold shrink-0">
                       ID: {{ MODULE_CODE_MAP[m.id] || m.id }}
@@ -1269,14 +1301,15 @@
                   </div>
 
                   <div class="flex items-center justify-between text-[10px] text-amber-900 dark:text-amber-200/90 leading-relaxed">
-                    <span>💡 <strong>{{ m.secretAccessExpireDate || '지정일' }} 23:59까지 유효한 AES 암호화 토큰</strong>이 적용된 링크입니다 (성명 마스킹 <code>**동</code> 영구 보호).</span>
+                    <span v-if="m.id === 'kcue_result'">💡 <strong>{{ m.secretAccessExpireDate || '지정일' }} 23:59까지</strong> 열리는 학생용 링크입니다. 링크에는 아무 정보도 없고, 학생이 <strong>학번 + 본인 전화번호 전체</strong>를 입력해 서버 확인을 통과해야 자기 지원 내역만 보입니다.</span>
+                    <span v-else>💡 <strong>{{ m.secretAccessExpireDate || '지정일' }} 23:59까지 유효한 AES 암호화 토큰</strong>이 적용된 링크입니다 (성명 마스킹 <code>**동</code> 영구 보호).</span>
                     <span v-if="m.secretAccessDate" class="text-amber-700 font-mono font-semibold">발급: {{ m.secretAccessDate }}</span>
                   </div>
                 </div>
 
                 <div v-else class="mt-1">
                   <p class="text-[10px] text-slate-400 m-0 leading-relaxed">
-                    현재 게스트 접속이 차단되어 있습니다. 학교 관리자에게 임시 열람을 제공할 때 토글을 켜면 원하는 유효 날짜를 정해 안전한 AES 암호화 링크를 생성할 수 있습니다.
+                    {{ m.id === 'kcue_result' ? '현재 학생용 링크가 닫혀 있습니다. 합격 발표 기간에 토글을 켜고 기간을 정한 뒤 링크를 학생들에게 보내면, 학생이 스마트폰에서 학번과 전화번호로 본인 확인 후 합불을 입력합니다.' : '현재 게스트 접속이 차단되어 있습니다. 학교 관리자에게 임시 열람을 제공할 때 토글을 켜면 원하는 유효 날짜를 정해 안전한 AES 암호화 링크를 생성할 수 있습니다.' }}
                   </p>
                 </div>
               </div>
@@ -1609,7 +1642,13 @@
             </button>
           </div>
         </div>
+        <p class="text-[11px] text-slate-500 mt-4 mb-0 leading-relaxed">
+          ※ 초기화 버튼을 누르면 지우기 전에 현재 자료를 아래 '학년도 보관함'에 자동으로 보관합니다. 보관에 실패하면 초기화는 진행되지 않습니다.
+        </p>
       </div>
+
+      <!-- 6. 학년도 보관함 (학교장추천) -->
+      <YearArchivePanel module="principal" />
     </div>
   </div>
 </template>
@@ -1625,16 +1664,18 @@ import {
   saveGeminiApiKey, 
   testGeminiApiKey, 
   fetchComprehensiveAiReport, 
-  saveComprehensiveAiReport, 
   generateComprehensiveAiStatReport,
+  COMPREHENSIVE_AI_SECTIONS,
   getSelectedGeminiModel,
   saveSelectedGeminiModel,
   fetchAvailableGeminiModels
 } from '../../api/geminiApi.js'
 import { getCurrentAcademicYear, compileComprehensiveStatPayload, loadComprehensiveAiReport } from '../../stat/composables/useStatData.js'
-import { getKcueSheetId, extractSheetId, saveKcueSheetId, KCUE_SHEET_KEY, verifyStatSheetPassword, getStatSessionPassword, setStatSessionPassword } from '../../api/statApi.js'
+import { getKcueSheetId, extractSheetId, saveKcueSheetId, KCUE_SHEET_KEY, verifyStatSheetPassword, getStatSessionPassword, setStatSessionPassword, getKcueStatSource, saveKcueStatSource } from '../../api/statApi.js'
 import { getAdmissionSheetId, saveAdmissionSheetId, fetchAdmissionCalendarData } from '../../services/admissionCalendarService.js'
 import { dialog } from '../common/dialog.js'
+import { archiveBeforeReset, getDefaultArchiveYear } from '../../api/yearArchiveApi.js'
+import YearArchivePanel from '../common/YearArchivePanel.vue'
 import { useAuthStore } from '../../stores/auth'
 import { clearAllApplicationStorage, clearAllRuralStorage } from '../../utils/storageUtils'
 import {
@@ -1657,7 +1698,8 @@ import {
   MODULE_CODE_MAP,
   RECOMMENDED_SYSTEM_NAMES,
   SUITE_TARGET_GROUPS,
-  DEFAULT_SCA_CAFE_NAME
+  DEFAULT_SCA_CAFE_NAME,
+  syncKcueGuestLinks
 } from '../../api/suiteModulesApi.js'
 import {
   GraduationCap,
@@ -1668,7 +1710,8 @@ import {
   BarChart3,
   GripVertical,
   Grid,
-  Coffee
+  Coffee,
+  Trophy
 } from 'lucide-vue-next'
 
 const auth = useAuthStore()
@@ -1759,15 +1802,24 @@ watch(selectedGeminiModel, async (newVal) => {
   }
 })
 const geminiAvailableModels = ref([
-  { role: 'latest_flash', isDefault: true, id: 'gemini-3.8-flash', version: '3.8', label: 'Gemini 3.8 Flash (최신 / 기본 권장)' },
-  { role: 'prev_flash', isDefault: false, id: 'gemini-3.7-flash', version: '3.7', label: 'Gemini 3.7 Flash (직전 최신)' },
-  { role: 'latest_lite', isDefault: false, id: 'gemini-3.8-flash-lite', version: '3.8', label: 'Gemini 3.8 Flash-Lite (최신 경량)' }
+  { role: 'main_1', isDefault: true, id: 'gemini-3.8-flash', version: '3.8', label: 'Gemini 3.8 Flash (최신 / 기본 권장)' },
+  { role: 'main_2', isDefault: false, id: 'gemini-3.7-flash', version: '3.7', label: 'Gemini 3.7 Flash (직전)' },
+  { role: 'lite', isDefault: false, id: 'gemini-3.5-flash-lite', version: '3.5', label: 'Gemini 3.5 Flash Lite (경량)' }
 ])
 const isFetchingModels = ref(false)
 
 const aiTargetAcademicYear = ref(getCurrentAcademicYear())
-const aiAvailableYears = ref(['2027', '2026', '2025', '2024'])
+// 현재 대입 학년도부터 4개 (2027.3.1 이후에는 2028부터)
+const aiAvailableYears = ref(Array.from({ length: 4 }, (_, i) => String(Number(getCurrentAcademicYear()) - i)))
 const comprehensiveAiReportState = ref(null)
+// 주제별 생성 중 아직 만들어지지 않은 주제 이름 (예전 한 번에 생성한 리포트는 sectionMeta 가 없으므로 완료로 봄)
+const aiIncompleteSectionLabels = computed(() => {
+  const r = comprehensiveAiReportState.value
+  if (!r?.sectionMeta) return []
+  return (r.incompleteSections || [])
+    .map(id => COMPREHENSIVE_AI_SECTIONS.find(s => s.id === id)?.label)
+    .filter(Boolean)
+})
 const isGeneratingAllAi = ref(false)
 const allAiProgressMessage = ref('')
 
@@ -1989,6 +2041,8 @@ async function refreshModuleSecretUrls() {
       m.teacherSecretAccessToken = proxyMod.secretAccessToken
     }
   }
+  // 기존에 발급된 통계 Secret 링크도 서버에 등록 (링크 주소는 그대로)
+  syncKcueGuestLinks(suiteModules.value).catch(() => {})
 }
 
 function isSimpleSecretExpired(m) {
@@ -2282,6 +2336,13 @@ async function copySecretUrl(m) {
   const expStr = m.secretAccessExpireDate || todayIsoDate.value
   try {
     await navigator.clipboard.writeText(url)
+    if (m.id === 'kcue_result') {
+      dialog.alert({
+        title: '학생용 합불 입력 링크 복사 완료',
+        message: `학생용 대입 합불 입력 링크가 클립보드에 복사되었습니다.\n\n${url}\n\n* 유효 만료일: ${expStr} 23:59까지 (${dday})\n* 학생은 스마트폰에서 링크를 열고 학번 + 본인 휴대전화 번호 전체로 본인 확인 후 자기 지원 건만 입력합니다.\n* 5번 틀리면 15분 잠금 · 10분 미사용 시 자동 나가기\n* 토글을 끄면 링크가 즉시 막힙니다.`
+      })
+      return
+    }
     dialog.alert({
       title: 'Secret 접속 URL 복사 완료',
       message: `학교 관리자 전용 Secret 접속 링크가 클립보드에 복사되었습니다.\n\n[Secret 접속 URL]\n${url}\n\n* 모듈 ID: ${MODULE_CODE_MAP[m.id] || m.id}\n* 유효 만료일: ${expStr} 23:59까지 (${dday})\n* AES-256-GCM 암호화 토큰이 적용되어 링크 소지자만 지정 기간 동안 비밀번호 없이 열람 가능합니다.\n* 기간이 경과하면 자동으로 접속이 차단되며, 토글을 꺼서 즉시 비활성화할 수도 있습니다.`
@@ -2302,7 +2363,7 @@ async function toggleSecretAccess(m) {
   if (m.secretAccessEnabled) {
     // 기존에 만료일이 없거나 이미 지난 날짜라면 기본 설정 (rollbook은 학기/학년도 고정용 장기 만료)
     if (!m.secretAccessExpireDate || m.secretAccessExpireDate < todayIsoDate.value) {
-      m.secretAccessExpireDate = m.id === 'rollbook' ? '2099-12-31' : getNextDayIsoDate(1)
+      m.secretAccessExpireDate = m.id === 'rollbook' ? '2099-12-31' : (m.id === 'kcue_result' ? getNextDayIsoDate(13) : getNextDayIsoDate(1))
     }
     const expiresAt = parseExpireDateToTimestamp(m.secretAccessExpireDate)
     m.secretAccessExpiresAt = expiresAt
@@ -2319,7 +2380,13 @@ async function toggleSecretAccess(m) {
   try {
     localStorage.setItem('suite_modules_cache', JSON.stringify(suiteModules.value))
     await saveSuiteModules(suiteModules.value)
-    if (m.secretAccessEnabled) {
+    if (m.secretAccessEnabled && m.id === 'kcue_result') {
+      const expStr = m.secretAccessExpireDate || todayIsoDate.value
+      dialog.alert({
+        title: '학생용 합불 입력 링크 열림',
+        message: `학생용 대입 합불 입력 링크가 열렸습니다.\n\n유효 만료일: ${expStr} 23:59까지 (${getSecretDdayLabel(m)})\n\n[URL 복사]로 링크를 학생들에게 보내 주세요. 학생은 학번과 본인 휴대전화 번호 전체로 본인 확인을 한 뒤 자기 지원 건의 합불만 입력할 수 있습니다.\n\n* 기간은 아래 만료일에서 언제든 바꿀 수 있습니다.\n* 토글을 끄면 즉시 막힙니다.`
+      })
+    } else if (m.secretAccessEnabled) {
       const expStr = m.secretAccessExpireDate || todayIsoDate.value
       dialog.alert({
         title: 'Secret 접속 통로 활성화',
@@ -2389,7 +2456,8 @@ const iconMap = {
   junior_college: School,
   rollbook: BookOpen,
   stat: BarChart3,
-  sca: Coffee
+  sca: Coffee,
+  kcue_result: Trophy
 }
 
 function getModuleThemeClasses(m) {
@@ -2408,6 +2476,8 @@ function getModuleThemeClasses(m) {
       return { iconBox: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300', categoryBadge: 'bg-slate-100 text-slate-700' }
     case 'sca':
       return { iconBox: 'bg-amber-50 text-amber-600 dark:bg-amber-900/30 dark:text-amber-400', categoryBadge: 'bg-amber-50 text-amber-700' }
+    case 'kcue_result':
+      return { iconBox: 'bg-rose-50 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400', categoryBadge: 'bg-rose-50 text-rose-700' }
     default:
       return { iconBox: 'bg-slate-100 text-slate-700', categoryBadge: 'bg-slate-100 text-slate-700' }
   }
@@ -2516,11 +2586,39 @@ const susiPeriodStatus = computed(() => {
 
 const isSusiPeriodActive = computed(() => susiPeriodStatus.value === 'ACTIVE')
 
+// ── 수시 통계 데이터 출처 (구글 시트 / Supabase) ──
+const kcueStatSource = ref('sheet')
+const kcueStatSourceSaving = ref(false)
+
+async function changeKcueStatSource(v) {
+  if (kcueStatSource.value === v || kcueStatSourceSaving.value) return
+  if (v === 'supabase') {
+    const ok = await dialog.confirm({
+      title: '수시 통계를 Supabase에서 읽기',
+      message: '꼼스탯 수시 통계와 Secret 링크가 Supabase 자료(합불 입력 반영, 전문대·졸업생 포함)를 사용합니다.\n\n읽지 못하면 자동으로 구글 시트를 사용하며, 언제든 다시 바꿀 수 있습니다.\n\n바꾸시겠습니까?',
+      confirmText: 'Supabase 사용',
+      cancelText: '취소'
+    })
+    if (!ok) return
+  }
+  kcueStatSourceSaving.value = true
+  try {
+    kcueStatSource.value = await saveKcueStatSource(v)
+    // 통계 Secret 링크도 서버에 등록해 둔다
+    syncKcueGuestLinks(suiteModules.value).catch(() => {})
+  } catch (e) {
+    await dialog.alert({ title: '저장 실패', message: e.message || String(e), level: 'error' })
+  } finally {
+    kcueStatSourceSaving.value = false
+  }
+}
+
 async function loadConfig() {
   inputSchoolName.value = await fetchSchoolName()
   inputLoginSystemName.value = await fetchLoginSystemName()
   suiteModules.value = await fetchSuiteModules()
   await refreshModuleSecretUrls()
+  getKcueStatSource(true).then(v => { kcueStatSource.value = v }).catch(() => {})
   const localEdit = localStorage.getItem('pcm_allow_area_edit') === 'true'
   allowAreaEdit.value = localEdit
   disclosureCount.value = await getDisclosureCount()
@@ -3381,21 +3479,74 @@ async function handleGenerateAllStatAiReport() {
     return
   }
 
-  isGeneratingAllAi.value = true
-  allAiProgressMessage.value = ''
-  try {
-    const payload = await compileComprehensiveStatPayload(aiTargetAcademicYear.value)
-    const res = await generateComprehensiveAiStatReport(key, aiTargetAcademicYear.value, payload, (msg) => {
-      allAiProgressMessage.value = msg
-    })
-    await saveComprehensiveAiReport(aiTargetAcademicYear.value, res.data)
-    comprehensiveAiReportState.value = res.data
-    await loadComprehensiveAiReport(aiTargetAcademicYear.value, true)
+  const yr = aiTargetAcademicYear.value
+  const labelOf = (id) => COMPREHENSIVE_AI_SECTIONS.find(s => s.id === id)?.label || id
+  const numOf = (id) => COMPREHENSIVE_AI_SECTIONS.findIndex(s => s.id === id) + 1
+  const total = COMPREHENSIVE_AI_SECTIONS.length
 
-    await dialog.alert({
-      title: '✨ 대입통계 전체 AI 심층 분석 완료',
-      message: `${aiTargetAcademicYear.value}학년도 대입 수시 지원 결과 및 학력 비교에 대한 전체 AI 심층 분석이 생성되어 Supabase DB에 영구 저장되었습니다!\n\n이제 '대입 통계 시스템'의 모든 탭(대학 그룹별 분석, 성적대별 경향, 학년별 성적비교, 학부모 상담 등)에 즉시 일괄 반영됩니다.`
-    })
+  // 지난 사이클이 중간에 멈췄다면(예: 4번에서 한도 소진) 묻지 않고 그 주제부터 이어서 진행
+  const existing = await fetchComprehensiveAiReport(yr).catch(() => null)
+  const pending = existing?.sectionMeta
+    ? (existing.incompleteSections || []).filter(id => COMPREHENSIVE_AI_SECTIONS.some(s => s.id === id))
+    : []
+  const isResume = pending.length > 0 && pending.length < total
+
+  const stopReasonText = (f) => {
+    if (f.kind === 'quota') return 'Gemini 호출 한도를 모두 사용했습니다. 한도는 보통 매일 한국시간 오후 4~5시쯤 회복됩니다.'
+    if (f.kind === 'busy') return 'Google 서버가 바쁘거나 응답이 늦습니다. 몇 분 뒤 다시 시도해 주세요.'
+    if (f.kind === 'key') return 'API Key에 문제가 있습니다. 위 카드에서 API Key를 확인해 주세요.'
+    return '아래 오류 내용을 확인해 주세요.'
+  }
+
+  isGeneratingAllAi.value = true
+  allAiProgressMessage.value = isResume ? `${numOf(pending[0])}번 ${labelOf(pending[0])}부터 이어서 진행합니다...` : ''
+  try {
+    const payload = await compileComprehensiveStatPayload(yr)
+    const runOnce = (onlySections, existingReport) => generateComprehensiveAiStatReport(
+      key, yr, payload, (msg) => { allAiProgressMessage.value = msg }, { onlySections, existingReport }
+    )
+
+    let res = await runOnce(isResume ? pending : null, existing)
+    let ranFull = !isResume
+    comprehensiveAiReportState.value = res.report
+
+    // 이어서 진행해 한 사이클을 완성했으면: 한도가 남아 있을 수 있으니 1번부터 다시 할지 묻기
+    if (res.cycleComplete && isResume) {
+      await loadComprehensiveAiReport(yr, true)
+      const again = await dialog.confirm({
+        title: '✨ 1사이클 완성',
+        message: `중단됐던 ${numOf(pending[0])}번 ${labelOf(pending[0])}부터 ${total}번까지 이어서 생성해 ${total}개 주제가 모두 채워졌습니다.\n\n호출 한도가 남아 있다면 1번(종합 총평)부터 다시 진행해 전체를 최신 내용으로 새로 만들까요?\n(중간에 한도가 다 되면 거기서 멈추고, 다음에 누를 때 그 주제부터 이어집니다. 기존 내용은 새로 만들어질 때까지 그대로 유지됩니다.)`,
+        confirmText: '1번부터 다시 진행',
+        cancelText: '여기서 마치기'
+      })
+      if (again) {
+        ranFull = true
+        allAiProgressMessage.value = '1번 종합 총평부터 다시 진행합니다...'
+        res = await runOnce(null, res.report)
+        comprehensiveAiReportState.value = res.report
+      } else {
+        return
+      }
+    }
+
+    await loadComprehensiveAiReport(yr, true)
+
+    if (res.cycleComplete) {
+      await dialog.alert({
+        title: '✨ 대입통계 전체 AI 심층 분석 완료',
+        message: `${yr}학년도 AI 심층 분석 ${ranFull ? `${total}개 주제가 모두` : '남은 주제가'} 생성되어 DB에 저장되었습니다.\n\n'대입 통계 시스템'의 각 탭(대학 그룹별 분석, 성적대별 경향, 학년별 성적비교, 학부모 상담 등)에 바로 반영됩니다.`
+      })
+    } else {
+      const f = res.failure
+      const doneText = res.done.length > 0
+        ? `이번에 완료·저장된 주제: ${res.done.map(id => `${numOf(id)}번 ${labelOf(id)}`).join(', ')}\n\n`
+        : ''
+      await dialog.alert({
+        title: `AI 심층 분석 중단 (${numOf(f.id)}번 ${f.label}에서 멈춤)`,
+        message: `${doneText}${stopReasonText(f)}\n\n다음에 이 버튼을 누르면 ${numOf(f.id)}번 ${f.label}부터 ${total}번까지 자동으로 이어서 진행합니다. 아직 생성되지 않은 주제는 기존 내용 또는 자동 진단 문구가 그대로 표시됩니다.\n\n[오류 내용]\n${f.message}`,
+        level: 'error'
+      })
+    }
   } catch (err) {
     console.error('전체 AI 분석 실패:', err)
     await dialog.alert({
@@ -3517,7 +3668,7 @@ async function resetApplicationsOnly() {
   if (!supabase) return
   if (!(await dialog.confirm({
     title: '⚠️ 지원 현황 초기화 경고',
-    message: '학생들이 제출한 모든 대입 학교장추천 희망서와 서명, 추천 확정 및 포기원 데이터가 영구 삭제됩니다. 계속하시겠습니까?',
+    message: `학생들이 제출한 모든 대입 학교장추천 희망서와 서명, 추천 확정 및 포기원 데이터가 영구 삭제됩니다. 계속하시겠습니까?\n\n※ 삭제 전에 현재 자료를 ${getDefaultArchiveYear()}학년도 보관함에 자동 보관합니다. (스토리지의 서명·스캔 이미지 파일은 보관되지 않습니다)`,
     confirmText: '지원 현황만 초기화',
     level: 'danger',
     dangerNotice: '이 작업은 취소할 수 없습니다. 모든 학급의 학생 신청 목록 및 스토리지 서명/문서 파일이 완전 삭제됩니다.',
@@ -3526,6 +3677,9 @@ async function resetApplicationsOnly() {
 
   resetAppLoading.value = true
   try {
+    // 0. 학년도 보관함에 먼저 보관 (실패하면 예외 → 아무것도 지우지 않고 중단)
+    await archiveBeforeReset(['principal'], '학교장추천 지원의사 현황 초기화')
+
     // 1. Supabase Storage 서명 및 보관 문서 파일 일괄 전면 삭제
     await clearAllApplicationStorage()
 
@@ -3570,7 +3724,7 @@ async function resetAllSystemData() {
   if (!supabase) return
   if (!(await dialog.confirm({
     title: '🚨 시스템 전체 초기화 경고',
-    message: '지원 현황을 포함한 대학 목록, 지역 정원 요강, 정보공시 재학생 설정 및 학생 마스터 DB, 서명 스토리지 파일 등 모든 데이터가 완전히 소멸됩니다. 정말로 공장 초기화를 진행하시겠습니까?',
+    message: `지원 현황을 포함한 대학 목록, 지역 정원 요강, 정보공시 재학생 설정 및 학생 마스터 DB, 서명 스토리지 파일 등 모든 데이터가 완전히 소멸됩니다. 정말로 공장 초기화를 진행하시겠습니까?\n\n※ 삭제 전에 학교장추천·농어촌 자료를 ${getDefaultArchiveYear()}학년도 보관함에 자동 보관합니다. (스토리지의 서명·스캔 이미지 파일은 보관되지 않습니다)`,
     confirmText: '모든 데이터 초기화',
     level: 'danger',
     dangerNotice: '모든 데이터베이스 테이블과 서명 스토리지 파일이 완전히 초기화됩니다. 이 작업은 즉각 반영되며 절대 취소할 수 없습니다.',
@@ -3579,6 +3733,9 @@ async function resetAllSystemData() {
 
   resetAllLoading.value = true
   try {
+    // 0. 학년도 보관함에 먼저 보관 (실패하면 예외 → 아무것도 지우지 않고 중단)
+    await archiveBeforeReset(['principal', 'rural'], '시스템 전체 초기화')
+
     // 1. 모든 Storage 버킷 (signatures, documents, rural_signatures) 파일 전면 삭제
     await clearAllApplicationStorage()
     await clearAllRuralStorage()
