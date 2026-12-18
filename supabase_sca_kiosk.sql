@@ -25,6 +25,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_sca_quarters_year_quarter
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sca_operating_days_session_dow
     ON sca.session_operating_days (session_id, day_of_week);
 
+-- 운영 기간(예전 '분기')마다 학기 지정: 1 / 2. 처음에는 1·2번째 기간 = 1학기, 3번째부터 = 2학기
+ALTER TABLE sca.operation_quarters ADD COLUMN IF NOT EXISTS semester SMALLINT;
+UPDATE sca.operation_quarters SET semester = CASE WHEN quarter <= 2 THEN 1 ELSE 2 END WHERE semester IS NULL;
+
 
 -- ── 1. 세션 묶음 ────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS sca.session_groups (
@@ -39,6 +43,15 @@ CREATE TABLE IF NOT EXISTS sca.session_groups (
 -- 세션마다 소속 묶음 (없으면 그 세션 하나가 하나의 묶음)
 ALTER TABLE sca.sessions
     ADD COLUMN IF NOT EXISTS group_id INTEGER REFERENCES sca.session_groups(id) ON DELETE SET NULL;
+
+-- 특별 세션: 그 날짜 하루만 운영 (세션 관리·요일 표에는 나오지 않음)
+--   '학습 일정 관리 → 날짜별 예외 등록 → 세션 조정'에서 sca.add_one_off_session() 으로만 등록
+ALTER TABLE sca.sessions ADD COLUMN IF NOT EXISTS one_off_date DATE;
+ALTER TABLE sca.sessions ADD COLUMN IF NOT EXISTS one_off_reason TEXT;
+-- 묶음 앞뒤에 이어 붙은 특별 세션의 감독: FALSE = 그 묶음 감독이 이어서 맡음(시간만 연장) / TRUE = 감독을 따로 정함
+--  (학생 입·퇴실은 어느 쪽이든 묶음과 한 번에 처리. 단독 특별 세션은 원래 감독 칸이 따로라 이 값과 무관)
+ALTER TABLE sca.sessions ADD COLUMN IF NOT EXISTS duty_separate BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS idx_sca_sessions_one_off ON sca.sessions (zone_id, one_off_date) WHERE one_off_date IS NOT NULL;
 
 -- 날짜별 세션 조정 (요일 기본값을 그 날짜에만 덮어씀)
 --   is_active = false : 그날 이 세션 운영 안 함   (예: 3/15 야간 2차시 끄기)
@@ -73,6 +86,8 @@ CREATE TABLE IF NOT EXISTS sca.kiosks (
     created_at TIMESTAMPTZ DEFAULT NOW(),
     last_seen_at TIMESTAMPTZ
 );
+-- 키오스크가 1분마다 보내는 기기 상태 (화면 꺼짐 방지·충전·화면 멈춤 기록 등, 관리 화면 표시용)
+ALTER TABLE sca.kiosks ADD COLUMN IF NOT EXISTS last_status JSONB;
 
 -- 키오스크 "스캔 발생" 신호 (비밀 정보 없음, 실시간 구독용 → 스캔 즉시 QR 교체)
 CREATE TABLE IF NOT EXISTS sca.kiosk_signals (
@@ -124,6 +139,12 @@ CREATE TABLE IF NOT EXISTS sca.device_changes (
     changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_sca_device_changes_student ON sca.device_changes (student_id, changed_at DESC);
+
+-- 학생 명단은 교사·관리자만 등록(엑셀·화면·ggomsuite 가져오기)하므로 등록하는 순간 이용 승인
+--  · 예전 방식으로 '등록(신청 전)'·'승인 대기'에 남아 있던 학생도 승인으로 바꿈 (거절은 그대로)
+--  · 휴대폰 번호는 학생이 처음 QR 을 찍을 때(또는 서약서를 쓸 때) 입력한 번호로 등록
+ALTER TABLE sca.applicant_pool ALTER COLUMN status SET DEFAULT 'approved';
+UPDATE sca.applicant_pool SET status = 'approved', updated_at = NOW() WHERE status IN ('applied', 'pending');
 
 
 -- ── 4. 입·퇴실 기록 (방문) ──────────────────────────────────────────
@@ -180,6 +201,122 @@ CREATE TRIGGER trg_sca_sync_seat_occupancy
     AFTER INSERT OR UPDATE OF status, seat_id ON sca.visits
     FOR EACH ROW EXECUTE FUNCTION sca.sync_seat_occupancy();
 
+-- 출결 확정 기록: 하루가 끝나면 그날 판정 결과를 저장 (이후 세션 설정·학년반이 바뀌어도 과거 통계 유지)
+--   학생 × 날짜 × 세션 묶음 1줄. 만들기·고치기는 서버 함수(11-2)만 함
+CREATE TABLE IF NOT EXISTS sca.attendance_daily (
+    id BIGSERIAL PRIMARY KEY,
+    report_date DATE NOT NULL,
+    zone_id INTEGER NOT NULL,
+    group_key TEXT NOT NULL,
+    group_name TEXT,
+    group_start TIMESTAMPTZ,
+    group_end TIMESTAMPTZ,
+    core_start TIMESTAMPTZ,
+    core_end TIMESTAMPTZ,
+    student_id UUID NOT NULL,
+    student_name TEXT,
+    student_code TEXT,
+    grade INTEGER,
+    class_number INTEGER,
+    student_number INTEGER,
+    is_valid BOOLEAN NOT NULL,
+    invalid_reason TEXT,
+    is_late BOOLEAN,
+    is_early_leave BOOLEAN,
+    first_check_in TIMESTAMPTZ,
+    last_check_out TIMESTAMPTZ,
+    study_minutes NUMERIC NOT NULL DEFAULT 0,
+    visit_count INTEGER,
+    has_manual BOOLEAN,
+    academic_year INTEGER,          -- 학년도 (운영 기간 기준, 기간 밖이면 3월 시작 학년도)
+    period_no INTEGER,              -- 운영 기간 번호 (방학이면 NULL)
+    period_name TEXT,
+    semester SMALLINT,              -- 1 / 2 (방학이면 NULL)
+    finalized_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_sca_attendance_daily UNIQUE (report_date, zone_id, group_key, student_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sca_attendance_daily_student ON sca.attendance_daily (student_id, report_date);
+CREATE INDEX IF NOT EXISTS idx_sca_attendance_daily_year ON sca.attendance_daily (academic_year, semester, report_date);
+
+-- 퇴실 누락 스트라이크 해제 기록 (관리자). 해제하면 그 운영 기간의 스트라이크를 해제 시각 이후부터 다시 셈
+CREATE TABLE IF NOT EXISTS sca.strike_releases (
+    id BIGSERIAL PRIMARY KEY,
+    student_id UUID NOT NULL REFERENCES sca.profiles_student(id) ON DELETE CASCADE,
+    period_start DATE NOT NULL,            -- 해제한 운영 기간 (operation_quarters.start_date)
+    reason TEXT NOT NULL,
+    released_by UUID,
+    released_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_sca_strike_releases_student ON sca.strike_releases (student_id, period_start);
+
+-- 감독 교사 명단 (학년도별). 엑셀로 처음 올리고 이후 화면에서 수정 (수정할 때마다 사유 기록)
+--   재직 기간: 빈칸 = 계속 근무. 2학기 두 칸이 모두 비면 2학기 재직. 근무하지 않는 학기는 sN_leave = TRUE ('휴직')
+CREATE TABLE IF NOT EXISTS sca.duty_teachers (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    academic_year INTEGER NOT NULL,
+    seq INTEGER,
+    name TEXT NOT NULL,
+    department TEXT,
+    birth_year INTEGER,                         -- 나이순 정렬용 (생년월일 중 태어난 해만 저장)
+    s1_start DATE,
+    s1_end DATE,
+    s1_leave BOOLEAN NOT NULL DEFAULT FALSE,
+    s2_start DATE,
+    s2_end DATE,
+    s2_leave BOOLEAN NOT NULL DEFAULT FALSE,
+    preferred_days TEXT[] NOT NULL DEFAULT '{}',    -- 희망 요일 (여러 개 가능)
+    unavailable_days TEXT[] NOT NULL DEFAULT '{}',  -- 불가 요일 (절대 배정 안 함)
+    opt_out BOOLEAN NOT NULL DEFAULT FALSE,          -- 감독 비희망 (배정 대상 제외)
+    memo TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_sca_duty_teachers_year ON sca.duty_teachers (academic_year, seq);
+
+-- 감독 명단·감독표 변경 기록 (관리자, 사유 필수)
+CREATE TABLE IF NOT EXISTS sca.duty_change_log (
+    id BIGSERIAL PRIMARY KEY,
+    academic_year INTEGER,
+    target TEXT NOT NULL,                       -- teacher / assignment / import
+    target_id UUID,
+    action TEXT NOT NULL,                       -- add / edit / delete / import / ...
+    summary TEXT,                               -- 사람이 읽는 한 줄 요약
+    detail JSONB,
+    reason TEXT NOT NULL,
+    changed_by UUID,
+    changed_by_name TEXT,
+    changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_sca_duty_change_log_year ON sca.duty_change_log (academic_year, changed_at DESC);
+
+-- 감독표 (기존 supervision_assignments 를 넓혀 씀): 날짜 × 학습 공간 × 세션 묶음마다 1명
+--   duty_teacher_id/supervisor_name: 배정된 교사 / signer_*: 실제 서명한 교사 (교사끼리 바꾼 경우 다름)
+--   감독 횟수는 서명했으면 실제 서명자, 아니면 배정된 교사로 셈
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS academic_year INTEGER;
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS group_key TEXT;
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS group_name TEXT;
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS slot_start TIMESTAMPTZ;
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS slot_end TIMESTAMPTZ;
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS duty_teacher_id UUID REFERENCES sca.duty_teachers(id) ON DELETE SET NULL;
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS signer_name TEXT;
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS signer_teacher_id UUID REFERENCES sca.duty_teachers(id) ON DELETE SET NULL;
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS signed_at TIMESTAMPTZ;
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS source TEXT;   -- auto / manual / handover / none
+-- 감독 없음: 관리자가 '이 칸은 감독 없이 운영'으로 정함 (배정 없음·미서명으로 세지 않음, 자동 배정이 채우지 않음)
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS no_duty BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE sca.supervision_assignments ADD COLUMN IF NOT EXISTS no_duty_reason TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sca_supervision_slot
+    ON sca.supervision_assignments (date, zone_id, group_key) WHERE group_key IS NOT NULL;
+
+-- 확정을 마친 날짜 (기록이 없는 날도 표시 → 다시 계산하지 않음)
+CREATE TABLE IF NOT EXISTS sca.attendance_days (
+    report_date DATE NOT NULL,
+    zone_id INTEGER NOT NULL,
+    row_count INTEGER NOT NULL DEFAULT 0,
+    finalized_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (report_date, zone_id)
+);
+
 
 -- ── 5. 권한 (RLS) ──────────────────────────────────────────────────
 GRANT ALL ON ALL TABLES    IN SCHEMA sca TO anon, authenticated, service_role;
@@ -205,7 +342,8 @@ BEGIN
     -- 모두 RLS 켜고 기존 정책 정리
     FOREACH t IN ARRAY ARRAY[
         'session_groups', 'kiosks', 'kiosk_signals', 'qr_tokens', 'scan_passes',
-        'student_devices', 'device_changes', 'visits', 'seat_occupancy', 'session_date_overrides'
+        'student_devices', 'device_changes', 'visits', 'seat_occupancy', 'session_date_overrides',
+        'attendance_daily', 'attendance_days', 'strike_releases', 'duty_teachers', 'duty_change_log'
     ] LOOP
         EXECUTE format('ALTER TABLE sca.%I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('DROP POLICY IF EXISTS "sca public access" ON sca.%I', t);
@@ -229,6 +367,12 @@ CREATE POLICY "sca staff read" ON sca.visits          FOR SELECT TO authenticate
 CREATE POLICY "sca staff read" ON sca.device_changes  FOR SELECT TO authenticated USING (sca.is_staff());
 CREATE POLICY "sca staff read" ON sca.kiosks          FOR SELECT TO authenticated USING (sca.is_staff());
 CREATE POLICY "sca staff read" ON sca.student_devices FOR SELECT TO authenticated USING (sca.is_staff());
+CREATE POLICY "sca staff read" ON sca.attendance_daily FOR SELECT TO authenticated USING (sca.is_staff());
+CREATE POLICY "sca staff read" ON sca.attendance_days  FOR SELECT TO authenticated USING (sca.is_staff());
+CREATE POLICY "sca staff read" ON sca.strike_releases  FOR SELECT TO authenticated USING (sca.is_staff());
+-- 감독 명단·변경 기록: 교사·관리자만 읽기, 쓰기는 서버 함수(관리자)로만
+CREATE POLICY "sca staff read" ON sca.duty_teachers    FOR SELECT TO authenticated USING (sca.is_staff());
+CREATE POLICY "sca staff read" ON sca.duty_change_log  FOR SELECT TO authenticated USING (sca.is_staff());
 -- qr_tokens, scan_passes: 정책 없음 = 외부 접근 완전 차단 (서버 함수만 사용)
 
 
@@ -241,15 +385,74 @@ RETURNS JSONB LANGUAGE sql IMMUTABLE AS $$
         'token_ttl_seconds',     70,    -- QR 토큰 유효 시간 (1분 갱신 + 여유)
         'token_overlap_seconds', 5,     -- 새 QR 발급 시 이전 QR 유예 시간
         'pass_ttl_seconds',      180,   -- 스캔 후 입·퇴실 완료까지 3분
-        'device_cooldown_days',  7      -- 휴대폰 변경 제한 기간
+        'device_cooldown_days',  7,     -- 휴대폰 변경 제한 기간
+        'attach_gap_minutes',    10,    -- 특별 세션이 묶음 앞·뒤 10분 이내면 그 묶음에 이어 붙임
+        'strike_limit',          3      -- 운영 기간 안 퇴실 누락(하루 1회로 셈) 3회째 → 다음 날부터 그 기간 이용 제한
     );
 $$;
 
 
 -- ── 7. 날짜별 세션 묶음 시간표 ──────────────────────────────────────
--- 운영일 규칙: 휴무일 아님 + (운영 분기 기간 안 또는 그날 추가 운영 세션 있음)
---             + 세션은 '날짜별 조정'이 있으면 그것을, 없으면 그 요일 기본값을 따름
-CREATE OR REPLACE FUNCTION sca.session_group_windows(p_date DATE, p_zone_id INTEGER)
+-- 7-1. 그날 실제로 운영하는 세션 목록
+--   휴무일이면 아무 세션도 없음
+--   특별 세션: 그 날짜에만 운영
+--   일반 세션: '날짜별 조정'이 있으면 그것을 따르고, 없으면 운영 분기 기간 안에서만 요일 기본값을 따름
+--             (방학 등 분기 밖에서는 조정으로 켠 세션·특별 세션만 운영)
+CREATE OR REPLACE FUNCTION sca.day_sessions(p_date DATE, p_zone_id INTEGER)
+RETURNS TABLE (
+    session_id INTEGER,
+    session_name TEXT,
+    group_id INTEGER,
+    group_name TEXT,
+    start_time TIME,
+    end_time TIME,
+    is_one_off BOOLEAN
+)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $$
+    WITH operating AS (
+        SELECT NOT EXISTS (
+                   SELECT 1 FROM sca.operation_exceptions e
+                   WHERE e.exception_date = p_date AND (e.zone_id = p_zone_id OR e.zone_id IS NULL)
+               ) AS is_open,
+               EXISTS (
+                   SELECT 1 FROM sca.operation_quarters q
+                   WHERE q.start_date IS NOT NULL AND q.end_date IS NOT NULL
+                     AND p_date BETWEEN q.start_date AND q.end_date
+               ) AS in_quarter
+    )
+    SELECT s.id,
+           s.name,
+           CASE WHEN s.one_off_date IS NULL THEN s.group_id END,
+           CASE WHEN s.one_off_date IS NULL THEN g.name END,
+           s.start_time,
+           s.end_time,
+           s.one_off_date IS NOT NULL
+    FROM sca.sessions s
+    LEFT JOIN sca.session_groups g ON g.id = s.group_id
+    CROSS JOIN operating
+    WHERE operating.is_open
+      AND s.zone_id = p_zone_id
+      AND CASE
+              WHEN s.one_off_date IS NOT NULL THEN s.one_off_date = p_date
+              ELSE COALESCE(
+                  (SELECT o.is_active FROM sca.session_date_overrides o
+                   WHERE o.session_id = s.id AND o.override_date = p_date),
+                  operating.in_quarter AND EXISTS (
+                      SELECT 1 FROM sca.session_operating_days d
+                      WHERE d.session_id = s.id AND d.is_active
+                        AND d.day_of_week = EXTRACT(DOW FROM p_date)::INT
+                  )
+              )
+          END
+    ORDER BY s.start_time;
+$$;
+
+-- 7-2. 그날의 세션 묶음 (입·퇴실 단위)
+--   특별 세션은 일반 묶음의 [중간 쉬는 시간 > 종료 후 10분 이내 > 시작 전 10분 이내] 순으로 이어 붙음 (없으면 단독)
+--   core_start/core_end : 원래 묶음 시간 → 지각·조퇴 판단 기준
+--   group_start/group_end: 특별 세션까지 포함한 시간 → 입실 가능 시작·퇴실 마감 기준
+DROP FUNCTION IF EXISTS sca.session_group_windows(DATE, INTEGER);
+CREATE FUNCTION sca.session_group_windows(p_date DATE, p_zone_id INTEGER)
 RETURNS TABLE (
     group_key TEXT,
     group_name TEXT,
@@ -257,67 +460,182 @@ RETURNS TABLE (
     group_start TIMESTAMPTZ,
     group_end TIMESTAMPTZ,
     entry_open TIMESTAMPTZ,
-    exit_close TIMESTAMPTZ
+    exit_close TIMESTAMPTZ,
+    core_start TIMESTAMPTZ,
+    core_end TIMESTAMPTZ,
+    has_extension BOOLEAN
 )
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $$
     WITH rules AS (
         SELECT (sca.checkin_rules()->>'entry_lead_minutes')::INT AS lead_min,
-               (sca.checkin_rules()->>'exit_grace_minutes')::INT AS grace_min
+               (sca.checkin_rules()->>'exit_grace_minutes')::INT AS grace_min,
+               (sca.checkin_rules()->>'attach_gap_minutes')::INT AS gap_min
     ),
-    operating AS (
-        SELECT (EXISTS (
-                   SELECT 1 FROM sca.operation_quarters q
-                   WHERE q.start_date IS NOT NULL AND q.end_date IS NOT NULL
-                     AND p_date BETWEEN q.start_date AND q.end_date
-               ) OR EXISTS (
-                   SELECT 1 FROM sca.session_date_overrides o
-                   WHERE o.zone_id = p_zone_id AND o.override_date = p_date AND o.is_active
-               ))
-           AND NOT EXISTS (
-                   SELECT 1 FROM sca.operation_exceptions e
-                   WHERE e.exception_date = p_date AND (e.zone_id = p_zone_id OR e.zone_id IS NULL)
-               ) AS is_open
+    ds AS (
+        SELECT d.*,
+               (p_date + d.start_time) AT TIME ZONE 'Asia/Seoul' AS s_start,
+               (p_date + d.end_time)   AT TIME ZONE 'Asia/Seoul' AS s_end
+        FROM sca.day_sessions(p_date, p_zone_id) d
     ),
-    sess AS (
-        SELECT s.id,
-               COALESCE('g' || s.group_id::TEXT, 's' || s.id::TEXT) AS gkey,
-               COALESCE(g.name, s.name) AS gname,
-               (p_date + s.start_time) AT TIME ZONE 'Asia/Seoul' AS s_start,
-               (p_date + s.end_time)   AT TIME ZONE 'Asia/Seoul' AS s_end
-        FROM sca.sessions s
-        LEFT JOIN sca.session_groups g ON g.id = s.group_id
-        WHERE s.zone_id = p_zone_id
-          AND COALESCE(
-              (SELECT o.is_active FROM sca.session_date_overrides o
-               WHERE o.session_id = s.id AND o.override_date = p_date),
-              EXISTS (
-                  SELECT 1 FROM sca.session_operating_days d
-                  WHERE d.session_id = s.id AND d.is_active
-                    AND d.day_of_week = EXTRACT(DOW FROM p_date)::INT
-              )
-          )
+    base AS (   -- 일반 세션으로 이루어진 원래 묶음
+        SELECT COALESCE('g' || ds.group_id::TEXT, 's' || ds.session_id::TEXT) AS gkey,
+               COALESCE(MIN(ds.group_name), MIN(ds.session_name)) AS gname,
+               MIN(ds.s_start) AS b_start,
+               MAX(ds.s_end) AS b_end
+        FROM ds WHERE NOT ds.is_one_off
+        GROUP BY 1
+    ),
+    attach AS ( -- 특별 세션 → 붙을 묶음
+        SELECT o.session_id AS o_id,
+               (SELECT b.gkey FROM base b
+                WHERE (o.s_start >= b.b_start AND o.s_end <= b.b_end)
+                   OR (o.s_start >= b.b_end AND o.s_start <= b.b_end + make_interval(mins => r.gap_min))
+                   OR (o.s_end <= b.b_start AND o.s_end >= b.b_start - make_interval(mins => r.gap_min))
+                ORDER BY CASE WHEN o.s_start >= b.b_start AND o.s_end <= b.b_end THEN 0
+                              WHEN o.s_start >= b.b_end THEN 1 ELSE 2 END,
+                         b.b_start
+                LIMIT 1) AS gkey
+        FROM ds o CROSS JOIN rules r
+        WHERE o.is_one_off
+    ),
+    alls AS (
+        SELECT ds.session_id, ds.s_start, ds.s_end,
+               CASE WHEN ds.is_one_off THEN COALESCE(a.gkey, 's' || ds.session_id::TEXT)
+                    ELSE COALESCE('g' || ds.group_id::TEXT, 's' || ds.session_id::TEXT) END AS gkey,
+               CASE WHEN ds.is_one_off AND a.gkey IS NULL THEN ds.session_name END AS solo_name
+        FROM ds LEFT JOIN attach a ON a.o_id = ds.session_id
+    ),
+    grouped AS (
+        SELECT alls.gkey,
+               COALESCE(MIN(b.gname), MIN(alls.solo_name)) AS gname,
+               ARRAY_AGG(alls.session_id ORDER BY alls.s_start) AS ids,
+               MIN(alls.s_start) AS g_start,
+               MAX(alls.s_end) AS g_end,
+               COALESCE(MIN(b.b_start), MIN(alls.s_start)) AS c_start,
+               COALESCE(MAX(b.b_end), MAX(alls.s_end)) AS c_end
+        FROM alls LEFT JOIN base b ON b.gkey = alls.gkey
+        GROUP BY alls.gkey
     )
-    SELECT sess.gkey,
-           MIN(sess.gname),
-           ARRAY_AGG(sess.id ORDER BY sess.s_start),
-           MIN(sess.s_start),
-           MAX(sess.s_end),
-           MIN(sess.s_start) - make_interval(mins => (SELECT lead_min FROM rules)),
-           MAX(sess.s_end)   + make_interval(mins => (SELECT grace_min FROM rules))
-    FROM sess, operating
-    WHERE operating.is_open
-    GROUP BY sess.gkey
-    ORDER BY MIN(sess.s_start);
+    SELECT g.gkey, g.gname, g.ids, g.g_start, g.g_end,
+           g.g_start - make_interval(mins => r.lead_min),
+           g.g_end   + make_interval(mins => r.grace_min),
+           g.c_start, g.c_end,
+           (g.g_start < g.c_start OR g.g_end > g.c_end)
+    FROM grouped g CROSS JOIN rules r
+    ORDER BY g.g_start;
 $$;
 
+-- 7-3. 지각·조퇴 판단 (원래 묶음 시간 기준, 특별 세션만 이용한 학생은 표시하지 않음)
+CREATE OR REPLACE FUNCTION sca.judge_late(p_in TIMESTAMPTZ, p_core_start TIMESTAMPTZ, p_core_end TIMESTAMPTZ, p_group_end TIMESTAMPTZ)
+RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS $$
+    SELECT p_in > p_core_start
+       AND NOT (p_group_end > p_core_end
+                AND p_in >= p_core_end - make_interval(mins => (sca.checkin_rules()->>'attach_gap_minutes')::INT));
+$$;
+CREATE OR REPLACE FUNCTION sca.judge_early_leave(p_out TIMESTAMPTZ, p_core_start TIMESTAMPTZ, p_core_end TIMESTAMPTZ, p_group_start TIMESTAMPTZ)
+RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS $$
+    SELECT p_out < p_core_end
+       AND NOT (p_group_start < p_core_start
+                AND p_out <= p_core_start + make_interval(mins => (sca.checkin_rules()->>'attach_gap_minutes')::INT));
+$$;
+
+-- 7-4. 특별 세션 등록 (관리자). 그날 운영하는 세션과 1초라도 겹치면 거부 (맞닿는 것은 허용)
+--  p_duty_separate: 묶음 앞뒤에 이어 붙을 때 감독을 따로 정할지 (FALSE = 그 묶음 감독이 이어서 맡음)
+DROP FUNCTION IF EXISTS sca.add_one_off_session(INTEGER, DATE, TEXT, TIME, TIME, TEXT);
+CREATE OR REPLACE FUNCTION sca.add_one_off_session(
+    p_zone_id INTEGER, p_date DATE, p_name TEXT, p_start TIME, p_end TIME, p_reason TEXT DEFAULT NULL,
+    p_duty_separate BOOLEAN DEFAULT FALSE
+)
+RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+DECLARE
+    v_conflict TEXT;
+    v_id INTEGER;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 등록할 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_name), '') = '' THEN RAISE EXCEPTION '세션 이름을 입력하세요.'; END IF;
+    IF p_date IS NULL THEN RAISE EXCEPTION '날짜를 선택하세요.'; END IF;
+    IF p_start IS NULL OR p_end IS NULL OR p_end <= p_start THEN
+        RAISE EXCEPTION '종료 시각은 시작 시각보다 늦어야 합니다. (자정을 넘길 수 없습니다)';
+    END IF;
+    IF EXISTS (SELECT 1 FROM sca.operation_exceptions e
+               WHERE e.exception_date = p_date AND (e.zone_id = p_zone_id OR e.zone_id IS NULL)) THEN
+        RAISE EXCEPTION '%은(는) 전체 휴무일이라 특별 세션을 등록할 수 없습니다.', p_date;
+    END IF;
+
+    -- 같은 공간에 동시에 등록하는 경우 차례로 처리
+    PERFORM pg_advisory_xact_lock(hashtext('sca_one_off_session'), p_zone_id);
+
+    SELECT string_agg(format('%s(%s~%s)', d.session_name, to_char(d.start_time, 'HH24:MI'), to_char(d.end_time, 'HH24:MI')),
+                      ', ' ORDER BY d.start_time)
+      INTO v_conflict
+    FROM sca.day_sessions(p_date, p_zone_id) d
+    WHERE d.start_time < p_end AND d.end_time > p_start;
+    IF v_conflict IS NOT NULL THEN
+        RAISE EXCEPTION '그날 운영하는 세션과 시간이 겹칩니다: %', v_conflict;
+    END IF;
+
+    INSERT INTO sca.sessions (zone_id, name, start_time, end_time, one_off_date, one_off_reason, duty_separate)
+    VALUES (p_zone_id, TRIM(p_name), p_start, p_end, p_date, NULLIF(TRIM(COALESCE(p_reason, '')), ''), COALESCE(p_duty_separate, FALSE))
+    RETURNING id INTO v_id;
+    RETURN v_id;
+END;
+$$;
+
+-- 7-4b. 이어 붙은 특별 세션의 감독 방식 바꾸기 (시간만 연장 ↔ 감독 따로)
+--   '시간만 연장'으로 바꾸면 따로 만든 감독 칸('x' + 세션 id)은 서명 전이면 지움 (서명했으면 기록으로 남김)
+CREATE OR REPLACE FUNCTION sca.one_off_set_duty_separate(p_session_id INTEGER, p_separate BOOLEAN)
+RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+DECLARE s sca.sessions%ROWTYPE;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 바꿀 수 있습니다.'; END IF;
+    SELECT * INTO s FROM sca.sessions WHERE id = p_session_id AND one_off_date IS NOT NULL;
+    IF NOT FOUND THEN RAISE EXCEPTION '특별 세션을 찾을 수 없습니다.'; END IF;
+    UPDATE sca.sessions SET duty_separate = COALESCE(p_separate, FALSE) WHERE id = p_session_id;
+    IF NOT COALESCE(p_separate, FALSE) THEN
+        DELETE FROM sca.supervision_assignments a
+        WHERE a.date = s.one_off_date AND a.zone_id = s.zone_id AND a.group_key = 'x' || s.id
+          AND a.signature_url IS NULL AND a.signed_at IS NULL;
+    END IF;
+END;
+$$;
+
+-- 7-5. 그날 일반 세션을 켤 때 특별 세션과 겹치면 거부
+CREATE OR REPLACE FUNCTION sca.check_override_overlap()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+DECLARE
+    v_s sca.sessions%ROWTYPE;
+    v_conflict TEXT;
+BEGIN
+    IF NOT NEW.is_active THEN RETURN NEW; END IF;
+    SELECT * INTO v_s FROM sca.sessions WHERE id = NEW.session_id;
+    SELECT string_agg(format('%s(%s~%s)', o.name, to_char(o.start_time, 'HH24:MI'), to_char(o.end_time, 'HH24:MI')), ', ')
+      INTO v_conflict
+    FROM sca.sessions o
+    WHERE o.zone_id = v_s.zone_id AND o.one_off_date = NEW.override_date AND o.id <> v_s.id
+      AND o.start_time < v_s.end_time AND o.end_time > v_s.start_time;
+    IF v_conflict IS NOT NULL THEN
+        RAISE EXCEPTION '''%'' 세션은 그날 특별 세션 %와(과) 시간이 겹쳐 켤 수 없습니다.', v_s.name, v_conflict;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_sca_override_overlap ON sca.session_date_overrides;
+CREATE TRIGGER trg_sca_override_overlap
+    BEFORE INSERT OR UPDATE ON sca.session_date_overrides
+    FOR EACH ROW EXECUTE FUNCTION sca.check_override_overlap();
+
 -- 방문의 퇴실 마감 시각 (입실 시각이 속한 묶음들 중 가장 늦은 퇴실 마감)
+--   어떤 경우에도 입실한 날 24:00(다음 날 00:00, 한국 시각)을 넘지 않음
 CREATE OR REPLACE FUNCTION sca.visit_deadline(p_check_in TIMESTAMPTZ, p_zone_id INTEGER)
 RETURNS TIMESTAMPTZ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $$
-    SELECT COALESCE(
-        (SELECT MAX(w.exit_close)
-         FROM sca.session_group_windows((p_check_in AT TIME ZONE 'Asia/Seoul')::DATE, p_zone_id) w
-         WHERE p_check_in BETWEEN w.entry_open AND w.exit_close),
-        p_check_in + INTERVAL '12 hours'
+    SELECT LEAST(
+        COALESCE(
+            (SELECT MAX(w.exit_close)
+             FROM sca.session_group_windows((p_check_in AT TIME ZONE 'Asia/Seoul')::DATE, p_zone_id) w
+             WHERE p_check_in BETWEEN w.entry_open AND w.exit_close),
+            p_check_in + INTERVAL '12 hours'
+        ),
+        (((p_check_in AT TIME ZONE 'Asia/Seoul')::DATE + 1)::TIMESTAMP) AT TIME ZONE 'Asia/Seoul'
     );
 $$;
 
@@ -334,6 +652,25 @@ BEGIN
       AND NOW() > sca.visit_deadline(v.check_in_at, v.zone_id);
     GET DIAGNOSTICS v_count = ROW_COUNT;
     RETURN v_count;
+END;
+$$;
+
+-- 서버 자동 정리 (키오스크가 꺼져 있어도 동작, 맨 아래 pg_cron 예약으로 10분마다 실행)
+--   ① 퇴실 마감이 지난 '재실 중' 기록 → 퇴실 누락(스트라이크) + 좌석 반환 (늦어도 00:00 기준)
+--   ② 지난 날짜 출결 확정 (밀린 날만)
+CREATE OR REPLACE FUNCTION sca.auto_cleanup()
+RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+DECLARE v_closed INTEGER; z RECORD;
+BEGIN
+    v_closed := sca.close_stale_visits(NULL, NULL);
+    FOR z IN SELECT id FROM sca.zones WHERE is_active LOOP
+        BEGIN
+            PERFORM sca._finalize_pending(z.id, 7);
+        EXCEPTION WHEN OTHERS THEN
+            RAISE WARNING 'sca.auto_cleanup: % 공간 출결 확정 실패: %', z.id, SQLERRM;
+        END;
+    END LOOP;
+    RETURN v_closed;
 END;
 $$;
 
@@ -374,8 +711,32 @@ BEGIN
 END;
 $$;
 
+-- 8-2b. 키오스크 이름 변경 / 삭제 (관리자). 삭제는 사용 중지된 키오스크만
+CREATE OR REPLACE FUNCTION sca.kiosk_rename(p_kiosk_id UUID, p_name TEXT)
+RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 변경할 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_name), '') = '' THEN RAISE EXCEPTION '이름을 입력하세요.'; END IF;
+    UPDATE sca.kiosks SET name = TRIM(p_name) WHERE id = p_kiosk_id;
+    IF NOT FOUND THEN RAISE EXCEPTION '키오스크를 찾을 수 없습니다.'; END IF;
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION sca.kiosk_delete(p_kiosk_id UUID)
+RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 삭제할 수 있습니다.'; END IF;
+    IF EXISTS (SELECT 1 FROM sca.kiosks WHERE id = p_kiosk_id AND is_active) THEN
+        RAISE EXCEPTION '사용 중인 키오스크는 삭제할 수 없습니다. 먼저 사용 중지하세요.';
+    END IF;
+    DELETE FROM sca.kiosks WHERE id = p_kiosk_id;   -- QR·진행권·신호는 함께 삭제, 입·퇴실 기록은 유지
+END;
+$fn$;
+
 -- 8-3. 새 QR 토큰 발급 (태블릿이 1분마다, 그리고 스캔 신호를 받을 때마다 호출)
-CREATE OR REPLACE FUNCTION sca.kiosk_issue_token(p_kiosk_id UUID, p_secret TEXT)
+--   p_status: 태블릿이 보내는 기기 상태 (선택)
+DROP FUNCTION IF EXISTS sca.kiosk_issue_token(UUID, TEXT);
+CREATE OR REPLACE FUNCTION sca.kiosk_issue_token(p_kiosk_id UUID, p_secret TEXT, p_status JSONB DEFAULT NULL)
 RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public, extensions AS $$
 DECLARE
     k sca.kiosks%ROWTYPE;
@@ -390,7 +751,7 @@ BEGIN
         RAISE EXCEPTION '사용이 중지된 키오스크입니다.';
     END IF;
 
-    UPDATE sca.kiosks SET last_seen_at = NOW() WHERE id = k.id;
+    UPDATE sca.kiosks SET last_seen_at = NOW(), last_status = COALESCE(p_status, last_status) WHERE id = k.id;
 
     -- 이전 QR 은 짧은 유예 후 만료 (화면 교체 순간 스캔한 학생 보호)
     UPDATE sca.qr_tokens
@@ -403,6 +764,9 @@ BEGIN
 
     -- 퇴실 마감이 지난 재실 기록 정리 (좌석 반환) - 키오스크가 켜져 있으면 1분마다 실행됨
     PERFORM sca.close_stale_visits(k.zone_id, NULL);
+
+    -- 지난 날짜 출결 확정 (밀린 날이 있을 때만 실제 작업, 한 번에 최대 7일)
+    PERFORM sca._finalize_pending(k.zone_id, 7);
 
     INSERT INTO sca.qr_tokens (token, kiosk_id, zone_id, expires_at)
     VALUES (v_token, k.id, k.zone_id, v_expires);
@@ -417,6 +781,60 @@ BEGIN
     );
 END;
 $$;
+
+
+-- 8-4. 키오스크 운영 시간표 (태블릿이 1분마다 호출)
+--   QR은 '입·퇴실 가능 시간'(그날 각 묶음의 입실 시작 ~ 퇴실 마감)에만 발급하고,
+--   그 밖의 시간에는 다음 입실 시작 시각을 보여 줌. 쉬는 동안에도 작동 신호·밀린 정리는 여기서 처리
+CREATE OR REPLACE FUNCTION sca.kiosk_schedule(p_kiosk_id UUID, p_secret TEXT, p_status JSONB DEFAULT NULL)
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public, extensions AS $fn$
+DECLARE
+    k sca.kiosks%ROWTYPE;
+    v_today DATE := (NOW() AT TIME ZONE 'Asia/Seoul')::DATE;
+    v_windows JSONB;
+    v_next TIMESTAMPTZ;
+    v_next_name TEXT;
+    i INTEGER;
+BEGIN
+    SELECT * INTO k FROM sca.kiosks WHERE id = p_kiosk_id;
+    IF NOT FOUND OR k.secret_hash <> encode(extensions.digest(COALESCE(p_secret, ''), 'sha256'), 'hex') THEN
+        RAISE EXCEPTION '등록되지 않은 키오스크입니다. 관리자에게 다시 등록을 요청하세요.';
+    END IF;
+    IF NOT k.is_active THEN
+        RAISE EXCEPTION '사용이 중지된 키오스크입니다.';
+    END IF;
+
+    UPDATE sca.kiosks SET last_seen_at = NOW(), last_status = COALESCE(p_status, last_status) WHERE id = k.id;
+    PERFORM sca.close_stale_visits(k.zone_id, NULL);
+    PERFORM sca._finalize_pending(k.zone_id, 7);
+
+    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+               'name', w.group_name, 'entry_open', w.entry_open, 'exit_close', w.exit_close,
+               'core_start', w.core_start, 'core_end', w.core_end, 'group_end', w.group_end
+           ) ORDER BY w.group_start), '[]'::jsonb)
+      INTO v_windows
+    FROM sca.session_group_windows(v_today, k.zone_id) w;
+
+    -- 다음 입실 시작 (오늘부터 14일 안)
+    FOR i IN 0..14 LOOP
+        SELECT w.entry_open, w.group_name INTO v_next, v_next_name
+        FROM sca.session_group_windows(v_today + i, k.zone_id) w
+        WHERE w.entry_open > NOW()
+        ORDER BY w.entry_open
+        LIMIT 1;
+        EXIT WHEN v_next IS NOT NULL;
+    END LOOP;
+
+    RETURN jsonb_build_object(
+        'server_time', NOW(),
+        'kiosk_name', k.name,
+        'zone_name', (SELECT name FROM sca.zones WHERE id = k.zone_id),
+        'windows', v_windows,
+        'next_open', v_next,
+        'next_name', v_next_name
+    );
+END;
+$fn$;
 
 
 -- ── 9. 학생 휴대폰 함수 ────────────────────────────────────────────
@@ -451,12 +869,14 @@ DECLARE
     v_windows JSONB;
     v_can_enter BOOLEAN;
     v_base JSONB;
+    v_w RECORD;
 BEGIN
     SELECT student_id INTO v_student FROM sca.student_devices WHERE device_id = p_pass.device_id;
 
     SELECT COALESCE(jsonb_agg(jsonb_build_object(
                'name', w.group_name, 'group_start', w.group_start, 'group_end', w.group_end,
-               'entry_open', w.entry_open, 'exit_close', w.exit_close) ORDER BY w.group_start), '[]'::jsonb),
+               'entry_open', w.entry_open, 'exit_close', w.exit_close,
+               'core_start', w.core_start, 'core_end', w.core_end, 'has_extension', w.has_extension) ORDER BY w.group_start), '[]'::jsonb),
            COALESCE(bool_or(NOW() BETWEEN w.entry_open AND w.group_end), FALSE)
       INTO v_windows, v_can_enter
     FROM sca.session_group_windows(v_today, p_pass.zone_id) w;
@@ -477,6 +897,7 @@ BEGIN
 
     v_base := v_base || jsonb_build_object(
         'stale_closed', v_stale,
+        'strike', sca.strike_status(v_student),
         'student', (SELECT jsonb_build_object('id', ps.id, 'name', ps.full_name, 'student_code', ps.username, 'grade', ps.grade)
                     FROM sca.profiles_student ps WHERE ps.id = v_student)
     );
@@ -487,11 +908,25 @@ BEGIN
     WHERE v.student_id = v_student AND v.status = 'open';
 
     IF FOUND THEN
+        -- 입실할 때 들어간 묶음 (원래 묶음 시간으로 '지금 나가면 조퇴인지' 판단)
+        SELECT * INTO v_w
+        FROM sca.session_group_windows((v_open.check_in_at AT TIME ZONE 'Asia/Seoul')::DATE, v_open.zone_id) gw
+        WHERE v_open.check_in_at BETWEEN gw.entry_open AND gw.exit_close
+        ORDER BY gw.group_start LIMIT 1;
         RETURN v_base || jsonb_build_object(
             'mode', 'check_out',
             'open_visit', jsonb_build_object('id', v_open.id, 'check_in_at', v_open.check_in_at,
                                              'seat_label', v_open.seat_label,
-                                             'deadline', sca.visit_deadline(v_open.check_in_at, v_open.zone_id)));
+                                             'deadline', sca.visit_deadline(v_open.check_in_at, v_open.zone_id),
+                                             'group_name', v_w.group_name,
+                                             'core_end', v_w.core_end,
+                                             'early_leave', CASE WHEN v_w.group_key IS NULL THEN FALSE
+                                                                 ELSE sca.judge_early_leave(NOW(), v_w.core_start, v_w.core_end, v_w.group_start) END));
+    END IF;
+
+    -- 퇴실 누락 3회 → 이용 제한 (퇴실은 위에서 이미 허용)
+    IF COALESCE((v_base->'strike'->>'banned')::BOOLEAN, FALSE) THEN
+        RETURN v_base || jsonb_build_object('mode', 'banned');
     END IF;
 
     IF NOT v_can_enter THEN
@@ -544,8 +979,13 @@ END;
 $$;
 
 -- 9-4. 본인 확인 + 휴대폰 등록/변경 (처음 쓰는 휴대폰일 때)
+--  p_consent: 이용 서약·개인정보 동의 여부
+--   · 서약한 적 없고 휴대폰을 한 번도 등록한 적 없는 학생(= QR 첫 이용)이면 동의가 필요
+--     → p_consent 없이 부르면 아무것도 저장하지 않고 {need_consent: true} 를 돌려줌, 동의 후 다시 부름
+--   · 휴대폰을 바꾼 학생(등록 기록이 있음)이나 이미 서약한 학생은 묻지 않음
+DROP FUNCTION IF EXISTS sca.identify_student(UUID, TEXT, TEXT, TEXT, TEXT);
 CREATE OR REPLACE FUNCTION sca.identify_student(
-    p_pass_id UUID, p_device_id TEXT, p_name TEXT, p_student_code TEXT, p_phone TEXT
+    p_pass_id UUID, p_device_id TEXT, p_name TEXT, p_student_code TEXT, p_phone TEXT, p_consent BOOLEAN DEFAULT FALSE
 )
 RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
 DECLARE
@@ -558,6 +998,7 @@ DECLARE
     v_old sca.student_devices%ROWTYPE;          -- 이 학생의 기존 휴대폰
     v_cooldown INTERVAL := make_interval(days => (sca.checkin_rules()->>'device_cooldown_days')::INT);
     v_last_change TIMESTAMPTZ;
+    v_new_phone BOOLEAN;
 BEGIN
     p := sca._get_pass(p_pass_id, p_device_id);
 
@@ -573,11 +1014,31 @@ BEGIN
     IF v_app.status <> 'approved' THEN
         RAISE EXCEPTION '아직 이용 승인이 되지 않았습니다. 담당 선생님께 문의하세요.';
     END IF;
-    IF v_app.phone_number IS NULL OR regexp_replace(v_app.phone_number, '\D', '', 'g') <> v_phone THEN
+    -- 교사가 등록한 학생(엑셀·화면)은 휴대폰 번호가 없음 → 처음 QR 을 찍을 때 입력한 번호로 등록 (동의 뒤 저장)
+    v_new_phone := regexp_replace(COALESCE(v_app.phone_number, ''), '\D', '', 'g') = '';
+    IF v_new_phone THEN
+        IF length(v_phone) < 10 OR length(v_phone) > 11 OR v_phone !~ '^01' THEN
+            RAISE EXCEPTION '휴대폰 번호를 확인하세요. (예: 01012345678)';
+        END IF;
+    ELSIF regexp_replace(v_app.phone_number, '\D', '', 'g') <> v_phone THEN
         RAISE EXCEPTION '등록된 휴대폰 번호와 다릅니다.';
     END IF;
     IF NOT EXISTS (SELECT 1 FROM sca.profiles_student WHERE id = v_app.id) THEN
         RAISE EXCEPTION '학생 정보가 준비되지 않았습니다. 담당 선생님께 문의하세요.';
+    END IF;
+
+    -- QR 첫 이용이면 이용 서약·개인정보 동의 (휴대폰을 바꾼 경우는 묻지 않음)
+    IF NOT COALESCE(v_app.pledge_accepted, FALSE)
+       AND NOT EXISTS (SELECT 1 FROM sca.device_changes dc WHERE dc.student_id = v_app.id) THEN
+        IF NOT COALESCE(p_consent, FALSE) THEN
+            RETURN jsonb_build_object('need_consent', TRUE, 'name', v_app.name, 'student_code', v_app.student_id);
+        END IF;
+        UPDATE sca.applicant_pool
+        SET pledge_accepted = TRUE, privacy_accepted = TRUE, pledged_at = NOW(), updated_at = NOW()
+        WHERE id = v_app.id;
+    END IF;
+    IF v_new_phone THEN
+        UPDATE sca.applicant_pool SET phone_number = v_phone, updated_at = NOW() WHERE id = v_app.id;
     END IF;
 
     SELECT * INTO v_dev FROM sca.student_devices WHERE device_id = p_device_id;
@@ -642,6 +1103,9 @@ BEGIN
     IF EXISTS (SELECT 1 FROM sca.visits WHERE student_id = v_student AND status = 'open') THEN
         RAISE EXCEPTION '이미 입실 중입니다. 퇴실하려면 QR을 다시 스캔하세요.';
     END IF;
+    IF COALESCE((sca.strike_status(v_student)->>'banned')::BOOLEAN, FALSE) THEN
+        RAISE EXCEPTION '퇴실 누락 3회로 이번 운영 기간 동안 이용이 제한되었습니다. 담당 선생님께 문의하세요.';
+    END IF;
 
     SELECT * INTO s FROM sca.seats WHERE id = p_seat_id;
     IF NOT FOUND OR s.zone_id IS DISTINCT FROM p.zone_id OR COALESCE(s.type, 'seat') <> 'seat' THEN
@@ -655,12 +1119,17 @@ BEGIN
     END IF;
 
     -- 구역별 학년 지정 (관리 화면 '구역별 학년 설정': configs.grade_restriction_enabled / sub_zone_grade_restrictions)
-    IF v_grade IS NOT NULL AND COALESCE((SELECT value FROM sca.configs WHERE key = 'grade_restriction_enabled')::TEXT, 'false') = 'true' THEN
+    --   구역 목록이 비어 있으면([]) 아무 학년도 못 쓰는 닫힌 구역, 설정이 없는 구역은 모두 허용
+    IF COALESCE((SELECT value FROM sca.configs WHERE key = 'grade_restriction_enabled')::TEXT, 'false') = 'true' THEN
         v_allowed := (SELECT value FROM sca.configs WHERE key = 'sub_zone_grade_restrictions')
                      -> p.zone_id::TEXT -> COALESCE(s.zone_name, '');
-        IF v_allowed IS NOT NULL AND jsonb_typeof(v_allowed) = 'array' AND jsonb_array_length(v_allowed) > 0
-           AND NOT (v_allowed @> to_jsonb(v_grade) OR v_allowed @> to_jsonb(v_grade::TEXT)) THEN
-            RAISE EXCEPTION '''%'' 구역은 다른 학년 전용 공간입니다. 다른 구역의 좌석을 골라 주세요.', COALESCE(s.zone_name, '');
+        IF v_allowed IS NOT NULL AND jsonb_typeof(v_allowed) = 'array' THEN
+            IF jsonb_array_length(v_allowed) = 0 THEN
+                RAISE EXCEPTION '''%'' 구역은 지금 이용할 수 없습니다. 다른 구역의 좌석을 골라 주세요.', COALESCE(s.zone_name, '');
+            END IF;
+            IF v_grade IS NOT NULL AND NOT (v_allowed @> to_jsonb(v_grade) OR v_allowed @> to_jsonb(v_grade::TEXT)) THEN
+                RAISE EXCEPTION '''%'' 구역은 다른 학년 전용 공간입니다. 다른 구역의 좌석을 골라 주세요.', COALESCE(s.zone_name, '');
+            END IF;
         END IF;
     END IF;
 
@@ -693,7 +1162,10 @@ BEGIN
         'group_start', w.group_start,
         'group_end', w.group_end,
         'exit_close', w.exit_close,
-        'is_late', NOW() > w.group_start
+        'core_start', w.core_start,
+        'core_end', w.core_end,
+        'has_extension', w.has_extension,
+        'is_late', sca.judge_late(NOW(), w.core_start, w.core_end, w.group_end)
     );
 END;
 $$;
@@ -745,48 +1217,104 @@ END;
 $$;
 
 
--- ── 10. 교사/관리자 수동 처리 (태블릿 고장·인터넷 장애 대비, 기록에 '수동' 표시) ──
-CREATE OR REPLACE FUNCTION sca.staff_check_in(p_student_id UUID, p_seat_id UUID, p_note TEXT DEFAULT NULL)
-RETURNS UUID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
-DECLARE v_zone INTEGER; v_id UUID; v_disabled BOOLEAN;
+-- ── 10. 교사/관리자 수동 처리 (태블릿 고장·휴대폰 문제·퇴실 누락 구제, 기록에 '수동' 표시) ──
+--   · 사유는 반드시 입력 (note 에 '[처리 교사] 사유' 로 남음)
+--   · 시각: 기본은 지금. 수동 입실은 오늘 안, 퇴실은 입실한 날 안에서 바꿀 수 있음
+--   · 퇴실 누락(무효)이 된 기록도 실제 나간 시각을 넣어 '퇴실 완료'로 구제할 수 있음
+DROP FUNCTION IF EXISTS sca.staff_check_in(UUID, UUID, TEXT);
+DROP FUNCTION IF EXISTS sca.staff_check_out(UUID, TEXT);
+
+-- 처리한 교사 이름: p_actor(공용 교사 계정이면 화면에서 그날 감독 서명한 교사 이름을 넘김)가 있으면 그 이름, 없으면 로그인 계정 이름
+DROP FUNCTION IF EXISTS sca._staff_note(TEXT, TEXT, TEXT);
+DROP FUNCTION IF EXISTS sca.staff_check_in(UUID, UUID, TEXT, TIMESTAMPTZ);
+DROP FUNCTION IF EXISTS sca.staff_check_out(UUID, TEXT, TIMESTAMPTZ);
+DROP FUNCTION IF EXISTS sca.staff_void_visit(UUID, TEXT);
+CREATE OR REPLACE FUNCTION sca._staff_note(p_old TEXT, p_action TEXT, p_note TEXT, p_actor TEXT DEFAULT NULL)
+RETURNS TEXT LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE v_who TEXT := NULLIF(LEFT(TRIM(COALESCE(p_actor, '')), 30), '');
+BEGIN
+    IF v_who IS NULL THEN
+        SELECT COALESCE(NULLIF(p.full_name, ''), p.username) INTO v_who FROM sca.profiles p WHERE p.id = auth.uid();
+    END IF;
+    RETURN CONCAT_WS(' / ', NULLIF(p_old, ''),
+        format('%s %s(%s): %s', to_char(NOW() AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI'), p_action, COALESCE(v_who, '교사'), TRIM(p_note)));
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION sca.staff_check_in(p_student_id UUID, p_seat_id UUID, p_note TEXT, p_at TIMESTAMPTZ DEFAULT NULL, p_actor TEXT DEFAULT NULL)
+RETURNS UUID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    v_zone INTEGER; v_id UUID; v_disabled BOOLEAN;
+    v_at TIMESTAMPTZ := COALESCE(p_at, NOW());
 BEGIN
     IF NOT sca.is_staff() THEN RAISE EXCEPTION '교사/관리자만 처리할 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_note), '') = '' THEN RAISE EXCEPTION '사유를 입력하세요.'; END IF;
+    IF v_at > NOW() + INTERVAL '1 minute' THEN RAISE EXCEPTION '앞으로의 시각으로는 입실할 수 없습니다.'; END IF;
+    IF (v_at AT TIME ZONE 'Asia/Seoul')::DATE <> (NOW() AT TIME ZONE 'Asia/Seoul')::DATE THEN
+        RAISE EXCEPTION '수동 입실 시각은 오늘 안에서만 정할 수 있습니다.';
+    END IF;
     SELECT zone_id, is_disabled INTO v_zone, v_disabled FROM sca.seats WHERE id = p_seat_id;
     IF v_zone IS NULL THEN RAISE EXCEPTION '좌석을 찾을 수 없습니다.'; END IF;
     IF v_disabled THEN RAISE EXCEPTION '사용 금지된 좌석입니다.'; END IF;
     PERFORM sca.close_stale_visits(NULL, p_student_id);
+    IF COALESCE((sca.strike_status(p_student_id)->>'banned')::BOOLEAN, FALSE) THEN
+        RAISE EXCEPTION '퇴실 누락 3회로 이용 제한 중인 학생입니다. 관리자가 해제해야 입실할 수 있습니다.';
+    END IF;
     BEGIN
         INSERT INTO sca.visits (student_id, zone_id, seat_id, check_in_at, check_in_source, manual_by, note)
-        VALUES (p_student_id, v_zone, p_seat_id, NOW(), 'manual', auth.uid(), p_note)
+        VALUES (p_student_id, v_zone, p_seat_id, v_at, 'manual', auth.uid(), sca._staff_note(NULL, '수동 입실', p_note, p_actor))
         RETURNING id INTO v_id;
     EXCEPTION WHEN unique_violation THEN
-        RAISE EXCEPTION '이미 입실 중인 학생이거나 사용 중인 좌석입니다.';
+        IF EXISTS (SELECT 1 FROM sca.visits WHERE student_id = p_student_id AND status = 'open') THEN
+            RAISE EXCEPTION '이미 입실 중인 학생입니다. 먼저 퇴실 처리하세요.';
+        END IF;
+        RAISE EXCEPTION '다른 학생이 사용 중인 좌석입니다.';
     END;
     RETURN v_id;
 END;
-$$;
+$fn$;
 
-CREATE OR REPLACE FUNCTION sca.staff_check_out(p_visit_id UUID, p_note TEXT DEFAULT NULL)
-RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+-- 퇴실 처리 (재실 중) 또는 퇴실 누락 구제 (no_checkout → closed)
+CREATE OR REPLACE FUNCTION sca.staff_check_out(p_visit_id UUID, p_note TEXT, p_at TIMESTAMPTZ DEFAULT NULL, p_actor TEXT DEFAULT NULL)
+RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    v sca.visits%ROWTYPE;
+    v_at TIMESTAMPTZ := COALESCE(p_at, NOW());
 BEGIN
     IF NOT sca.is_staff() THEN RAISE EXCEPTION '교사/관리자만 처리할 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_note), '') = '' THEN RAISE EXCEPTION '사유를 입력하세요.'; END IF;
+    SELECT * INTO v FROM sca.visits WHERE id = p_visit_id FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION '기록을 찾을 수 없습니다.'; END IF;
+    IF v.status NOT IN ('open', 'no_checkout') THEN
+        RAISE EXCEPTION '재실 중이거나 퇴실 누락인 기록만 퇴실 처리할 수 있습니다.';
+    END IF;
+    IF v.status = 'no_checkout' AND p_at IS NULL THEN
+        RAISE EXCEPTION '퇴실 누락을 구제하려면 실제로 나간 시각을 입력하세요.';
+    END IF;
+    IF v_at <= v.check_in_at THEN RAISE EXCEPTION '퇴실 시각은 입실 시각(%)보다 늦어야 합니다.', to_char(v.check_in_at AT TIME ZONE 'Asia/Seoul', 'HH24:MI'); END IF;
+    IF v_at > NOW() + INTERVAL '1 minute' THEN RAISE EXCEPTION '앞으로의 시각으로는 퇴실할 수 없습니다.'; END IF;
+    IF (v_at AT TIME ZONE 'Asia/Seoul')::DATE <> (v.check_in_at AT TIME ZONE 'Asia/Seoul')::DATE THEN
+        RAISE EXCEPTION '퇴실 시각은 입실한 날 안에서만 정할 수 있습니다.';
+    END IF;
     UPDATE sca.visits
-    SET check_out_at = NOW(), status = 'closed', check_out_source = 'manual', manual_by = auth.uid(),
-        note = CONCAT_WS(' / ', note, p_note), updated_at = NOW()
-    WHERE id = p_visit_id AND status = 'open';
-    IF NOT FOUND THEN RAISE EXCEPTION '재실 중인 기록이 아닙니다.'; END IF;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION sca.staff_void_visit(p_visit_id UUID, p_note TEXT)
-RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
-BEGIN
-    IF NOT sca.is_staff() THEN RAISE EXCEPTION '교사/관리자만 처리할 수 있습니다.'; END IF;
-    UPDATE sca.visits
-    SET status = 'void', manual_by = auth.uid(), note = CONCAT_WS(' / ', note, p_note), updated_at = NOW()
+    SET check_out_at = v_at, status = 'closed', check_out_source = 'manual', manual_by = auth.uid(),
+        note = sca._staff_note(note, CASE WHEN v.status = 'no_checkout' THEN '퇴실 누락 구제' ELSE '수동 퇴실' END, p_note, p_actor),
+        updated_at = NOW()
     WHERE id = p_visit_id;
 END;
-$$;
+$fn$;
+
+CREATE OR REPLACE FUNCTION sca.staff_void_visit(p_visit_id UUID, p_note TEXT, p_actor TEXT DEFAULT NULL)
+RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+BEGIN
+    IF NOT sca.is_staff() THEN RAISE EXCEPTION '교사/관리자만 처리할 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_note), '') = '' THEN RAISE EXCEPTION '사유를 입력하세요.'; END IF;
+    UPDATE sca.visits
+    SET status = 'void', manual_by = auth.uid(), note = sca._staff_note(note, '무효 처리', p_note, p_actor), updated_at = NOW()
+    WHERE id = p_visit_id AND status <> 'void';
+    IF NOT FOUND THEN RAISE EXCEPTION '이미 무효이거나 없는 기록입니다.'; END IF;
+END;
+$fn$;
 
 
 -- ── 11. 출결 판정·이용 시간 통계 ────────────────────────────────────
@@ -794,7 +1322,10 @@ $$;
 --   is_valid      : 묶음 안의 모든 방문이 퇴실까지 시간 안에 기록됨
 --   invalid_reason: no_checkout(퇴실 누락) / out_of_window(허용 시간 밖 입·퇴실)
 --   study_minutes : 세션 시간 안에서만, 쉬는 시간 제외 (무효면 0)
-CREATE OR REPLACE FUNCTION sca.attendance_report(p_from DATE, p_to DATE, p_zone_id INTEGER DEFAULT NULL)
+--   (내부용) 학생 정보가 들어 있으므로 외부에서는 교사/관리자만 쓸 수 있는 attendance_report() 로 호출
+DROP FUNCTION IF EXISTS sca.attendance_report(DATE, DATE, INTEGER);
+DROP FUNCTION IF EXISTS sca._attendance_report(DATE, DATE, INTEGER);
+CREATE FUNCTION sca._attendance_report(p_from DATE, p_to DATE, p_zone_id INTEGER DEFAULT NULL)
 RETURNS TABLE (
     report_date DATE,
     zone_id INTEGER,
@@ -813,7 +1344,12 @@ RETURNS TABLE (
     last_check_out TIMESTAMPTZ,
     study_minutes NUMERIC,
     visit_count INTEGER,
-    has_manual BOOLEAN
+    has_manual BOOLEAN,
+    group_start TIMESTAMPTZ,
+    group_end TIMESTAMPTZ,
+    core_start TIMESTAMPTZ,
+    core_end TIMESTAMPTZ,
+    student_code TEXT
 )
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $$
     WITH days AS (
@@ -824,7 +1360,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $$
     ),
     win AS (
         SELECT days.w_day, zs.w_zone, w.group_key AS w_key, w.group_name AS w_name, w.session_ids AS w_sessions,
-               w.group_start AS w_start, w.group_end AS w_end, w.entry_open AS w_open, w.exit_close AS w_close
+               w.group_start AS w_start, w.group_end AS w_end, w.entry_open AS w_open, w.exit_close AS w_close,
+               w.core_start AS w_cstart, w.core_end AS w_cend
         FROM days CROSS JOIN zs
         CROSS JOIN LATERAL sca.session_group_windows(days.w_day, zs.w_zone) w
     ),
@@ -874,25 +1411,1127 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $$
            MIN(j.w_name),
            j.v_student,
            ps.full_name,
-           ps.grade,
-           ps.class_number,
-           ps.student_number,
+           -- 학년·반·번호가 비어 있으면 학번(5자리: 학년 1 + 반 2 + 번호 2)에서 계산
+           COALESCE(ps.grade,          CASE WHEN ps.username ~ '^[1-3][0-9]{4}$' THEN substring(ps.username, 1, 1)::INT END),
+           COALESCE(ps.class_number,   CASE WHEN ps.username ~ '^[1-3][0-9]{4}$' THEN substring(ps.username, 2, 2)::INT END),
+           COALESCE(ps.student_number, CASE WHEN ps.username ~ '^[1-3][0-9]{4}$' THEN substring(ps.username, 4, 2)::INT END),
            BOOL_AND(j.bad IS NULL),
            CASE WHEN BOOL_OR(j.bad = 'no_checkout') THEN 'no_checkout'
                 WHEN BOOL_OR(j.bad = 'out_of_window') THEN 'out_of_window' END,
-           MIN(j.v_in) > MIN(j.w_start),
-           BOOL_AND(j.bad IS NULL) AND MAX(j.v_out) < MIN(j.w_end),
+           sca.judge_late(MIN(j.v_in), MIN(j.w_cstart), MIN(j.w_cend), MIN(j.w_end)),
+           BOOL_AND(j.bad IS NULL) AND sca.judge_early_leave(MAX(j.v_out), MIN(j.w_cstart), MIN(j.w_cend), MIN(j.w_start)),
            MIN(j.v_in),
            MAX(j.v_out),
            CASE WHEN BOOL_AND(j.bad IS NULL) THEN ROUND(COALESCE(SUM(m.m_minutes), 0), 1) ELSE 0 END,
            COUNT(DISTINCT j.v_id)::INT,
-           BOOL_OR(j.v_manual)
+           BOOL_OR(j.v_manual),
+           MIN(j.w_start),
+           MIN(j.w_end),
+           MIN(j.w_cstart),
+           MIN(j.w_cend),
+           ps.username
     FROM judged j
     LEFT JOIN mins m ON m.m_visit = j.v_id AND m.m_key = j.w_key AND m.m_day = j.w_day
     LEFT JOIN sca.profiles_student ps ON ps.id = j.v_student
-    GROUP BY j.w_day, j.w_zone, j.w_key, j.v_student, ps.full_name, ps.grade, ps.class_number, ps.student_number
-    ORDER BY j.w_day, j.w_zone, MIN(j.w_start), ps.grade, ps.class_number, ps.student_number;
+    GROUP BY j.w_day, j.w_zone, j.w_key, j.v_student, ps.full_name, ps.grade, ps.class_number, ps.student_number, ps.username
+    ORDER BY j.w_day, j.w_zone, MIN(j.w_start), ps.username;
 $$;
+
+-- 교사/관리자용 (오늘처럼 아직 확정 전인 날짜를 실시간으로 볼 때)
+CREATE FUNCTION sca.attendance_report(p_from DATE, p_to DATE, p_zone_id INTEGER DEFAULT NULL)
+RETURNS TABLE (
+    report_date DATE, zone_id INTEGER, group_key TEXT, group_name TEXT,
+    student_id UUID, student_name TEXT, grade INTEGER, class_number INTEGER, student_number INTEGER,
+    is_valid BOOLEAN, invalid_reason TEXT, is_late BOOLEAN, is_early_leave BOOLEAN,
+    first_check_in TIMESTAMPTZ, last_check_out TIMESTAMPTZ, study_minutes NUMERIC, visit_count INTEGER, has_manual BOOLEAN,
+    group_start TIMESTAMPTZ, group_end TIMESTAMPTZ, core_start TIMESTAMPTZ, core_end TIMESTAMPTZ, student_code TEXT
+)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = sca, public AS $$
+BEGIN
+    IF NOT sca.is_staff() THEN RAISE EXCEPTION '교사/관리자만 볼 수 있습니다.'; END IF;
+    IF p_to - p_from > 400 THEN RAISE EXCEPTION '한 번에 400일까지만 계산할 수 있습니다.'; END IF;
+    RETURN QUERY SELECT * FROM sca._attendance_report(p_from, p_to, p_zone_id);
+END;
+$$;
+
+
+-- ── 11-2. 출결 확정 ────────────────────────────────────────────────
+-- 날짜가 속한 운영 기간·학기 (운영 기간 밖 = 방학 → period/semester 없음, 학년도는 3월 시작 기준)
+CREATE OR REPLACE FUNCTION sca.period_of_date(p_date DATE)
+RETURNS TABLE (academic_year INTEGER, period_no INTEGER, period_name TEXT, semester SMALLINT)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $$
+    SELECT * FROM (
+        SELECT q.academic_year, q.quarter, COALESCE(NULLIF(TRIM(q.quarter_name), ''), q.quarter || '번 기간'),
+               COALESCE(q.semester, CASE WHEN q.quarter <= 2 THEN 1 ELSE 2 END)::SMALLINT
+        FROM sca.operation_quarters q
+        WHERE q.start_date IS NOT NULL AND q.end_date IS NOT NULL AND p_date BETWEEN q.start_date AND q.end_date
+        ORDER BY q.start_date DESC
+        LIMIT 1
+    ) found
+    UNION ALL
+    SELECT (CASE WHEN EXTRACT(MONTH FROM p_date) >= 3 THEN EXTRACT(YEAR FROM p_date) ELSE EXTRACT(YEAR FROM p_date) - 1 END)::INT,
+           NULL::INT, NULL::TEXT, NULL::SMALLINT
+    WHERE NOT EXISTS (
+        SELECT 1 FROM sca.operation_quarters q
+        WHERE q.start_date IS NOT NULL AND q.end_date IS NOT NULL AND p_date BETWEEN q.start_date AND q.end_date
+    );
+$$;
+
+-- 하루 확정 (이미 확정된 날이면 다시 계산해서 덮어씀)
+CREATE OR REPLACE FUNCTION sca.finalize_day(p_date DATE, p_zone_id INTEGER DEFAULT NULL)
+RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+DECLARE
+    v_count INTEGER;
+    v_year INTEGER; v_pno INTEGER; v_pname TEXT; v_sem SMALLINT;
+BEGIN
+    SELECT p.academic_year, p.period_no, p.period_name, p.semester
+      INTO v_year, v_pno, v_pname, v_sem
+    FROM sca.period_of_date(p_date) p;
+
+    DELETE FROM sca.attendance_daily a
+    WHERE a.report_date = p_date AND (p_zone_id IS NULL OR a.zone_id = p_zone_id);
+
+    INSERT INTO sca.attendance_daily (
+        report_date, zone_id, group_key, group_name, group_start, group_end, core_start, core_end,
+        student_id, student_name, student_code, grade, class_number, student_number,
+        is_valid, invalid_reason, is_late, is_early_leave, first_check_in, last_check_out,
+        study_minutes, visit_count, has_manual, academic_year, period_no, period_name, semester, finalized_at
+    )
+    SELECT r.report_date, r.zone_id, r.group_key, r.group_name, r.group_start, r.group_end, r.core_start, r.core_end,
+           r.student_id, r.student_name, r.student_code, r.grade, r.class_number, r.student_number,
+           r.is_valid, r.invalid_reason, r.is_late, r.is_early_leave, r.first_check_in, r.last_check_out,
+           COALESCE(r.study_minutes, 0), r.visit_count, r.has_manual, v_year, v_pno, v_pname, v_sem, NOW()
+    FROM sca._attendance_report(p_date, p_date, p_zone_id) r
+    WHERE r.student_id IS NOT NULL;
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+
+    INSERT INTO sca.attendance_days (report_date, zone_id, row_count, finalized_at)
+    SELECT p_date, z.id,
+           (SELECT count(*) FROM sca.attendance_daily a WHERE a.report_date = p_date AND a.zone_id = z.id),
+           NOW()
+    FROM sca.zones z
+    WHERE p_zone_id IS NULL OR z.id = p_zone_id
+    ON CONFLICT (report_date, zone_id) DO UPDATE
+        SET row_count = EXCLUDED.row_count, finalized_at = EXCLUDED.finalized_at;
+
+    RETURN v_count;
+END;
+$$;
+
+-- 밀린 날짜 확정 (어제까지, 자정 직후 1시간은 그저께까지). 키오스크가 1분마다 호출
+CREATE OR REPLACE FUNCTION sca._finalize_pending(p_zone_id INTEGER DEFAULT NULL, p_max_days INTEGER DEFAULT 62)
+RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+DECLARE
+    v_last DATE := ((NOW() - INTERVAL '1 hour') AT TIME ZONE 'Asia/Seoul')::DATE - 1;
+    z RECORD;
+    d DATE;
+    n INTEGER := 0;
+BEGIN
+    -- 여러 키오스크가 동시에 부르면 하나만 작업
+    IF NOT pg_try_advisory_xact_lock(hashtext('sca_finalize_pending')) THEN RETURN 0; END IF;
+    FOR z IN SELECT id FROM sca.zones WHERE p_zone_id IS NULL OR id = p_zone_id ORDER BY id LOOP
+        d := COALESCE(
+            (SELECT MAX(ad.report_date) + 1 FROM sca.attendance_days ad WHERE ad.zone_id = z.id),
+            (SELECT MIN((v.check_in_at AT TIME ZONE 'Asia/Seoul')::DATE) FROM sca.visits v WHERE v.zone_id = z.id)
+        );
+        WHILE d IS NOT NULL AND d <= v_last AND n < p_max_days LOOP
+            PERFORM sca.finalize_day(d, z.id);
+            n := n + 1;
+            d := d + 1;
+        END LOOP;
+    END LOOP;
+    RETURN n;
+END;
+$$;
+
+-- 교사/관리자: 통계 화면을 열 때 밀린 날짜 확정 (키오스크가 꺼져 있던 날 대비)
+CREATE OR REPLACE FUNCTION sca.refresh_attendance()
+RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+BEGIN
+    IF NOT sca.is_staff() THEN RAISE EXCEPTION '교사/관리자만 할 수 있습니다.'; END IF;
+    RETURN sca._finalize_pending(NULL, 400);
+END;
+$$;
+
+-- 관리자: 기간 다시 확정 (세션 설정을 바꾼 뒤 일부러 과거에도 반영하고 싶을 때)
+CREATE OR REPLACE FUNCTION sca.refinalize_range(p_from DATE, p_to DATE, p_zone_id INTEGER DEFAULT NULL)
+RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+DECLARE
+    v_last DATE := ((NOW() - INTERVAL '1 hour') AT TIME ZONE 'Asia/Seoul')::DATE - 1;
+    d DATE;
+    n INTEGER := 0;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 할 수 있습니다.'; END IF;
+    IF p_from IS NULL OR p_to IS NULL OR p_to < p_from THEN RAISE EXCEPTION '기간을 확인하세요.'; END IF;
+    IF p_to - p_from > 400 THEN RAISE EXCEPTION '한 번에 400일까지만 다시 확정할 수 있습니다.'; END IF;
+    d := p_from;
+    WHILE d <= LEAST(p_to, v_last) LOOP
+        PERFORM sca.finalize_day(d, p_zone_id);
+        n := n + 1;
+        d := d + 1;
+    END LOOP;
+    RETURN n;
+END;
+$$;
+
+-- 이미 확정된 지난 날짜의 입·퇴실 기록이 바뀌면 (교사 수동 처리 등) 그날만 자동으로 다시 확정
+CREATE OR REPLACE FUNCTION sca._refinalize_if_done(p_date DATE, p_zone_id INTEGER)
+RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+BEGIN
+    IF p_date IS NULL OR p_zone_id IS NULL THEN RETURN; END IF;
+    IF p_date >= (NOW() AT TIME ZONE 'Asia/Seoul')::DATE THEN RETURN; END IF;
+    IF EXISTS (SELECT 1 FROM sca.attendance_days WHERE report_date = p_date AND zone_id = p_zone_id) THEN
+        PERFORM sca.finalize_day(p_date, p_zone_id);
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION sca._visits_changed()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $$
+DECLARE r RECORD;
+BEGIN
+    IF TG_OP IN ('UPDATE', 'DELETE') THEN
+        FOR r IN SELECT DISTINCT (o.check_in_at AT TIME ZONE 'Asia/Seoul')::DATE AS dd, o.zone_id FROM old_rows o LOOP
+            PERFORM sca._refinalize_if_done(r.dd, r.zone_id);
+        END LOOP;
+    END IF;
+    IF TG_OP IN ('UPDATE', 'INSERT') THEN
+        FOR r IN SELECT DISTINCT (nw.check_in_at AT TIME ZONE 'Asia/Seoul')::DATE AS dd, nw.zone_id FROM new_rows nw LOOP
+            PERFORM sca._refinalize_if_done(r.dd, r.zone_id);
+        END LOOP;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_sca_visits_refinalize_ins ON sca.visits;
+DROP TRIGGER IF EXISTS trg_sca_visits_refinalize_upd ON sca.visits;
+DROP TRIGGER IF EXISTS trg_sca_visits_refinalize_del ON sca.visits;
+CREATE TRIGGER trg_sca_visits_refinalize_ins AFTER INSERT ON sca.visits
+    REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION sca._visits_changed();
+CREATE TRIGGER trg_sca_visits_refinalize_upd AFTER UPDATE ON sca.visits
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION sca._visits_changed();
+CREATE TRIGGER trg_sca_visits_refinalize_del AFTER DELETE ON sca.visits
+    REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION sca._visits_changed();
+
+
+-- ── 11-3. 공부 시간 랭킹 (확정 기록 기준) ───────────────────────────
+-- 이름 가리기: 김민수 → 김○수, 이현 → 이○
+CREATE OR REPLACE FUNCTION sca.mask_name(p TEXT)
+RETURNS TEXT LANGUAGE sql IMMUTABLE AS $fn$
+    SELECT CASE
+        WHEN p IS NULL OR length(p) < 2 THEN p
+        WHEN length(p) = 2 THEN left(p, 1) || '○'
+        ELSE left(p, 1) || repeat('○', length(p) - 2) || right(p, 1)
+    END;
+$fn$;
+
+-- 교사/관리자: 전체 순위와 실명·학번
+-- 학생·학부모: 상위 10명(이름 가림) + 본인 순위 (p_student_id + p_student_code 가 맞을 때만 본인 표시)
+DROP FUNCTION IF EXISTS sca.study_ranking(DATE, DATE, INTEGER, INTEGER, UUID, TEXT);
+CREATE FUNCTION sca.study_ranking(
+    p_from DATE, p_to DATE, p_zone_id INTEGER DEFAULT NULL, p_limit INTEGER DEFAULT 10,
+    p_student_id UUID DEFAULT NULL, p_student_code TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    rank INTEGER, is_me BOOLEAN, student_id UUID, display_name TEXT, student_code TEXT,
+    grade INTEGER, class_number INTEGER, study_minutes NUMERIC, days INTEGER
+)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    v_staff BOOLEAN := sca.is_staff();
+    v_me UUID;
+BEGIN
+    IF p_to - p_from > 400 THEN RAISE EXCEPTION '한 번에 400일까지만 계산할 수 있습니다.'; END IF;
+    -- 본인 확인: 학번이 맞아야 본인 순위를 보여 줌
+    SELECT ps.id INTO v_me FROM sca.profiles_student ps
+    WHERE ps.id = p_student_id AND ps.username = TRIM(COALESCE(p_student_code, ''));
+
+    RETURN QUERY
+    WITH agg AS (
+        SELECT a.student_id AS sid,
+               (ARRAY_AGG(a.student_name ORDER BY a.report_date DESC))[1] AS nm,
+               (ARRAY_AGG(a.student_code ORDER BY a.report_date DESC))[1] AS code,
+               (ARRAY_AGG(a.grade ORDER BY a.report_date DESC))[1] AS gr,
+               (ARRAY_AGG(a.class_number ORDER BY a.report_date DESC))[1] AS cls,
+               SUM(CASE WHEN a.is_valid THEN a.study_minutes ELSE 0 END) AS mins,
+               COUNT(DISTINCT a.report_date) FILTER (WHERE a.is_valid) AS dys
+        FROM sca.attendance_daily a
+        WHERE a.report_date BETWEEN p_from AND p_to
+          AND (p_zone_id IS NULL OR a.zone_id = p_zone_id)
+        GROUP BY a.student_id
+        HAVING SUM(CASE WHEN a.is_valid THEN a.study_minutes ELSE 0 END) > 0
+    ),
+    ranked AS (
+        SELECT agg.*, (RANK() OVER (ORDER BY agg.mins DESC))::INT AS rk FROM agg
+    )
+    SELECT r.rk,
+           (v_me IS NOT NULL AND r.sid = v_me),
+           CASE WHEN v_staff THEN r.sid END,
+           CASE WHEN v_staff OR (v_me IS NOT NULL AND r.sid = v_me) THEN r.nm ELSE sca.mask_name(r.nm) END,
+           CASE WHEN v_staff THEN r.code END,
+           r.gr,
+           CASE WHEN v_staff THEN r.cls END,
+           ROUND(r.mins, 0),
+           r.dys::INT
+    FROM ranked r
+    WHERE r.rk <= CASE WHEN v_staff THEN GREATEST(COALESCE(p_limit, 10), 1) ELSE LEAST(GREATEST(COALESCE(p_limit, 10), 1), 10) END
+       OR (v_me IS NOT NULL AND r.sid = v_me)
+    ORDER BY r.rk, r.nm;
+END;
+$fn$;
+
+
+-- ── 11-4. 학생·학부모 화면용 내 출결 (본인 확인: 학생 id + 학번 + 휴대폰 번호) ──
+CREATE OR REPLACE FUNCTION sca.student_overview(p_student_id UUID, p_student_code TEXT, p_phone TEXT, p_from DATE, p_to DATE)
+RETURNS JSONB LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    ps sca.profiles_student%ROWTYPE;
+    v_today DATE := (NOW() AT TIME ZONE 'Asia/Seoul')::DATE;
+    v_zone INTEGER;
+    v_vid UUID; v_in TIMESTAMPTZ; v_vzone INTEGER; v_seat TEXT;
+BEGIN
+    SELECT * INTO ps FROM sca.profiles_student WHERE id = p_student_id AND username = TRIM(COALESCE(p_student_code, ''));
+    IF NOT FOUND OR NOT EXISTS (
+        SELECT 1 FROM sca.applicant_pool a
+        WHERE a.id = p_student_id
+          AND regexp_replace(COALESCE(a.phone_number, ''), '\D', '', 'g') <> ''
+          AND regexp_replace(COALESCE(a.phone_number, ''), '\D', '', 'g') = regexp_replace(COALESCE(p_phone, ''), '\D', '', 'g')
+    ) THEN
+        RAISE EXCEPTION '학생 정보를 확인할 수 없습니다. 다시 로그인하세요.';
+    END IF;
+    IF p_to - p_from > 400 THEN RAISE EXCEPTION '한 번에 400일까지만 볼 수 있습니다.'; END IF;
+
+    SELECT v.id, v.check_in_at, v.zone_id, COALESCE(st.display_number, st.seat_number)
+      INTO v_vid, v_in, v_vzone, v_seat
+    FROM sca.visits v LEFT JOIN sca.seats st ON st.id = v.seat_id
+    WHERE v.student_id = ps.id AND v.status = 'open'
+    LIMIT 1;
+
+    v_zone := COALESCE(
+        v_vzone,
+        (SELECT v.zone_id FROM sca.visits v WHERE v.student_id = ps.id ORDER BY v.check_in_at DESC LIMIT 1),
+        (SELECT z.id FROM sca.zones z WHERE z.is_active ORDER BY z.created_at LIMIT 1)
+    );
+
+    RETURN jsonb_build_object(
+        'server_time', NOW(),
+        'student', jsonb_build_object(
+            'name', ps.full_name, 'code', ps.username,
+            'grade', COALESCE(ps.grade, CASE WHEN ps.username ~ '^[1-3][0-9]{4}$' THEN substring(ps.username, 1, 1)::INT END),
+            'class', COALESCE(ps.class_number, CASE WHEN ps.username ~ '^[1-3][0-9]{4}$' THEN substring(ps.username, 2, 2)::INT END)
+        ),
+        'zone', jsonb_build_object('id', v_zone, 'name', (SELECT z.name FROM sca.zones z WHERE z.id = v_zone)),
+        'strike', sca.strike_status(ps.id),
+        'open_visit', CASE WHEN v_vid IS NULL THEN NULL ELSE jsonb_build_object(
+            'check_in_at', v_in, 'seat_label', v_seat,
+            'zone_name', (SELECT z.name FROM sca.zones z WHERE z.id = v_vzone),
+            'deadline', sca.visit_deadline(v_in, v_vzone)) END,
+        'windows', (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                'name', w.group_name, 'core_start', w.core_start, 'core_end', w.core_end,
+                'group_start', w.group_start, 'group_end', w.group_end,
+                'entry_open', w.entry_open, 'exit_close', w.exit_close, 'has_extension', w.has_extension
+            ) ORDER BY w.group_start), '[]'::jsonb)
+            FROM sca.session_group_windows(v_today, v_zone) w),
+        'today', (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                'group_name', t.group_name, 'core_start', t.core_start, 'core_end', t.core_end,
+                'is_valid', t.is_valid, 'invalid_reason', t.invalid_reason, 'is_late', t.is_late, 'is_early_leave', t.is_early_leave,
+                'first_check_in', t.first_check_in, 'last_check_out', t.last_check_out, 'study_minutes', t.study_minutes,
+                'visit_count', t.visit_count
+            ) ORDER BY t.first_check_in), '[]'::jsonb)
+            FROM sca._attendance_report(v_today, v_today, NULL) t WHERE t.student_id = ps.id),
+        'days', (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                'date', a.report_date, 'group_name', a.group_name,
+                'is_valid', a.is_valid, 'invalid_reason', a.invalid_reason, 'is_late', a.is_late, 'is_early_leave', a.is_early_leave,
+                'first_check_in', a.first_check_in, 'last_check_out', a.last_check_out, 'study_minutes', a.study_minutes
+            ) ORDER BY a.report_date, a.group_start), '[]'::jsonb)
+            FROM sca.attendance_daily a
+            WHERE a.student_id = ps.id AND a.report_date BETWEEN p_from AND p_to AND a.report_date < v_today)
+    );
+END;
+$fn$;
+
+
+-- ── 11-5. 퇴실 누락 스트라이크 (3회 아웃) ───────────────────────────
+--   지금 운영 기간 안에서 퇴실 누락(no_checkout)이 있었던 날을 하루 1회로 셈 (관리자 해제 이후 것만)
+--   스트라이크 한도(3)째 날의 다음 날부터 그 운영 기간이 끝날 때까지 입실 제한. 운영 기간 밖(방학)은 제한 없음
+--   교사가 '퇴실 누락 구제'를 하면 그 기록은 no_checkout 이 아니므로 자동으로 빠짐
+CREATE OR REPLACE FUNCTION sca._strike_list(p_student_id UUID DEFAULT NULL)
+RETURNS TABLE (
+    student_id UUID, student_name TEXT, student_code TEXT,
+    period_name TEXT, period_start DATE, period_end DATE,
+    strikes INTEGER, strike_dates DATE[], banned BOOLEAN, banned_from DATE, released_at TIMESTAMPTZ
+)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+    WITH t AS (
+        SELECT (NOW() AT TIME ZONE 'Asia/Seoul')::DATE AS today,
+               GREATEST((sca.checkin_rules()->>'strike_limit')::INT, 1) AS lim
+    ),
+    per AS (
+        SELECT q.start_date AS ps, q.end_date AS pe,
+               COALESCE(NULLIF(TRIM(q.quarter_name), ''), q.quarter || '번 기간') AS pn
+        FROM sca.operation_quarters q CROSS JOIN t
+        WHERE q.start_date IS NOT NULL AND q.end_date IS NOT NULL AND t.today BETWEEN q.start_date AND q.end_date
+        ORDER BY q.start_date DESC
+        LIMIT 1
+    ),
+    rel AS (
+        SELECT r.student_id AS sid, MAX(r.released_at) AS ra
+        FROM sca.strike_releases r JOIN per ON r.period_start = per.ps
+        GROUP BY r.student_id
+    ),
+    sd AS (
+        SELECT v.student_id AS sid, (v.check_in_at AT TIME ZONE 'Asia/Seoul')::DATE AS d
+        FROM sca.visits v
+        CROSS JOIN per
+        LEFT JOIN rel ON rel.sid = v.student_id
+        WHERE v.status = 'no_checkout'
+          AND (p_student_id IS NULL OR v.student_id = p_student_id)
+          AND (v.check_in_at AT TIME ZONE 'Asia/Seoul')::DATE BETWEEN per.ps AND per.pe
+          AND (rel.ra IS NULL OR v.check_in_at > rel.ra)
+        GROUP BY 1, 2
+    ),
+    agg AS (
+        SELECT sd.sid, ARRAY_AGG(sd.d ORDER BY sd.d) AS ds FROM sd GROUP BY sd.sid
+    )
+    SELECT agg.sid, p.full_name, p.username,
+           per.pn, per.ps, per.pe,
+           cardinality(agg.ds),
+           agg.ds,
+           (cardinality(agg.ds) >= t.lim AND agg.ds[t.lim] < t.today),
+           CASE WHEN cardinality(agg.ds) >= t.lim THEN agg.ds[t.lim] + 1 END,
+           rel.ra
+    FROM agg
+    CROSS JOIN per
+    CROSS JOIN t
+    LEFT JOIN sca.profiles_student p ON p.id = agg.sid
+    LEFT JOIN rel ON rel.sid = agg.sid
+    ORDER BY cardinality(agg.ds) DESC, p.username;
+$fn$;
+
+-- 학생 한 명의 스트라이크 상태 (키오스크·학생 화면용)
+CREATE OR REPLACE FUNCTION sca.strike_status(p_student_id UUID)
+RETURNS JSONB LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+    SELECT COALESCE(
+        (SELECT jsonb_build_object(
+                    'strikes', s.strikes, 'limit', GREATEST((sca.checkin_rules()->>'strike_limit')::INT, 1),
+                    'dates', to_jsonb(s.strike_dates), 'banned', s.banned,
+                    'banned_from', s.banned_from, 'banned_until', s.period_end, 'period_name', s.period_name)
+         FROM sca._strike_list(p_student_id) s),
+        jsonb_build_object('strikes', 0, 'limit', GREATEST((sca.checkin_rules()->>'strike_limit')::INT, 1), 'banned', FALSE)
+    );
+$fn$;
+
+-- 교사·관리자: 지금 운영 기간 스트라이크 목록
+DROP FUNCTION IF EXISTS sca.strike_overview();
+CREATE FUNCTION sca.strike_overview()
+RETURNS TABLE (
+    student_id UUID, student_name TEXT, student_code TEXT,
+    period_name TEXT, period_start DATE, period_end DATE,
+    strikes INTEGER, strike_dates DATE[], banned BOOLEAN, banned_from DATE, released_at TIMESTAMPTZ
+)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+BEGIN
+    IF NOT sca.is_staff() THEN RAISE EXCEPTION '교사/관리자만 볼 수 있습니다.'; END IF;
+    RETURN QUERY SELECT * FROM sca._strike_list(NULL);
+END;
+$fn$;
+
+-- 관리자: 이용 제한(스트라이크) 해제. 지금 운영 기간의 스트라이크를 0부터 다시 셈
+CREATE OR REPLACE FUNCTION sca.strike_release(p_student_id UUID, p_reason TEXT)
+RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE v_ps DATE;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 해제할 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_reason), '') = '' THEN RAISE EXCEPTION '해제 사유를 입력하세요.'; END IF;
+    SELECT q.start_date INTO v_ps FROM sca.operation_quarters q
+    WHERE q.start_date IS NOT NULL AND q.end_date IS NOT NULL
+      AND (NOW() AT TIME ZONE 'Asia/Seoul')::DATE BETWEEN q.start_date AND q.end_date
+    ORDER BY q.start_date DESC LIMIT 1;
+    IF v_ps IS NULL THEN RAISE EXCEPTION '지금은 운영 기간이 아니라 해제할 스트라이크가 없습니다.'; END IF;
+    INSERT INTO sca.strike_releases (student_id, period_start, reason, released_by)
+    VALUES (p_student_id, v_ps, TRIM(p_reason), auth.uid());
+END;
+$fn$;
+
+
+-- ── 11-6. 감독 교사 명단 ────────────────────────────────────────────
+CREATE OR REPLACE FUNCTION sca._duty_actor_name()
+RETURNS TEXT LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+    SELECT COALESCE((SELECT NULLIF(p.full_name, '') FROM sca.profiles p WHERE p.id = auth.uid()), '관리자');
+$fn$;
+
+-- 한 명 추가·수정 (p_row: duty_teachers 열 이름의 JSON, id 가 있으면 수정)
+CREATE OR REPLACE FUNCTION sca.duty_teacher_save(p_row JSONB, p_reason TEXT)
+RETURNS UUID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    r sca.duty_teachers;
+    v_before JSONB;
+    v_id UUID;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 수정할 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_reason), '') = '' THEN RAISE EXCEPTION '변경 사유를 입력하세요.'; END IF;
+    r := jsonb_populate_record(NULL::sca.duty_teachers, p_row);
+    IF COALESCE(TRIM(r.name), '') = '' THEN RAISE EXCEPTION '성명을 입력하세요.'; END IF;
+
+    IF r.id IS NOT NULL THEN
+        SELECT to_jsonb(t) INTO v_before FROM sca.duty_teachers t WHERE t.id = r.id;
+        IF v_before IS NULL THEN RAISE EXCEPTION '교사를 찾을 수 없습니다.'; END IF;
+        UPDATE sca.duty_teachers SET
+            seq = r.seq, name = TRIM(r.name), department = NULLIF(TRIM(COALESCE(r.department, '')), ''),
+            birth_year = r.birth_year,
+            s1_start = r.s1_start, s1_end = r.s1_end, s1_leave = COALESCE(r.s1_leave, FALSE),
+            s2_start = r.s2_start, s2_end = r.s2_end, s2_leave = COALESCE(r.s2_leave, FALSE),
+            preferred_days = COALESCE(r.preferred_days, '{}'), unavailable_days = COALESCE(r.unavailable_days, '{}'),
+            opt_out = COALESCE(r.opt_out, FALSE), memo = NULLIF(TRIM(COALESCE(r.memo, '')), ''), updated_at = NOW()
+        WHERE id = r.id;
+        v_id := r.id;
+    ELSE
+        IF r.academic_year IS NULL THEN RAISE EXCEPTION '학년도가 필요합니다.'; END IF;
+        INSERT INTO sca.duty_teachers (academic_year, seq, name, department, birth_year,
+            s1_start, s1_end, s1_leave, s2_start, s2_end, s2_leave, preferred_days, unavailable_days, opt_out, memo)
+        VALUES (r.academic_year,
+            COALESCE(r.seq, (SELECT COALESCE(MAX(seq), 0) + 1 FROM sca.duty_teachers WHERE academic_year = r.academic_year)),
+            TRIM(r.name), NULLIF(TRIM(COALESCE(r.department, '')), ''), r.birth_year,
+            r.s1_start, r.s1_end, COALESCE(r.s1_leave, FALSE), r.s2_start, r.s2_end, COALESCE(r.s2_leave, FALSE),
+            COALESCE(r.preferred_days, '{}'), COALESCE(r.unavailable_days, '{}'), COALESCE(r.opt_out, FALSE),
+            NULLIF(TRIM(COALESCE(r.memo, '')), ''))
+        RETURNING id INTO v_id;
+    END IF;
+
+    INSERT INTO sca.duty_change_log (academic_year, target, target_id, action, summary, detail, reason, changed_by, changed_by_name)
+    SELECT t.academic_year, 'teacher', t.id,
+           CASE WHEN v_before IS NULL THEN 'add' ELSE 'edit' END,
+           CASE WHEN v_before IS NULL THEN t.name || ' 교사 추가' ELSE t.name || ' 교사 정보 수정' END,
+           jsonb_build_object('before', v_before, 'after', to_jsonb(t)),
+           TRIM(p_reason), auth.uid(), sca._duty_actor_name()
+    FROM sca.duty_teachers t WHERE t.id = v_id;
+    RETURN v_id;
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION sca.duty_teacher_delete(p_id UUID, p_reason TEXT)
+RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE v_before sca.duty_teachers;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 삭제할 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_reason), '') = '' THEN RAISE EXCEPTION '삭제 사유를 입력하세요.'; END IF;
+    SELECT * INTO v_before FROM sca.duty_teachers WHERE id = p_id;
+    IF NOT FOUND THEN RAISE EXCEPTION '교사를 찾을 수 없습니다.'; END IF;
+    DELETE FROM sca.duty_teachers WHERE id = p_id;
+    INSERT INTO sca.duty_change_log (academic_year, target, target_id, action, summary, detail, reason, changed_by, changed_by_name)
+    VALUES (v_before.academic_year, 'teacher', p_id, 'delete', v_before.name || ' 교사 삭제',
+            jsonb_build_object('before', to_jsonb(v_before)), TRIM(p_reason), auth.uid(), sca._duty_actor_name());
+END;
+$fn$;
+
+-- 엑셀 명단 한꺼번에 등록. p_replace = TRUE 이면 그 학년도 명단을 지우고 새로 등록
+CREATE OR REPLACE FUNCTION sca.duty_teachers_import(p_year INTEGER, p_rows JSONB, p_replace BOOLEAN)
+RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE v_count INTEGER; v_removed INTEGER := 0;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 등록할 수 있습니다.'; END IF;
+    IF p_year IS NULL THEN RAISE EXCEPTION '학년도가 필요합니다.'; END IF;
+    IF p_replace THEN
+        DELETE FROM sca.duty_teachers WHERE academic_year = p_year;
+        GET DIAGNOSTICS v_removed = ROW_COUNT;
+    END IF;
+    INSERT INTO sca.duty_teachers (academic_year, seq, name, department, birth_year,
+        s1_start, s1_end, s1_leave, s2_start, s2_end, s2_leave, preferred_days, unavailable_days, opt_out, memo)
+    SELECT p_year, x.seq, TRIM(x.name), NULLIF(TRIM(COALESCE(x.department, '')), ''), x.birth_year,
+           x.s1_start, x.s1_end, COALESCE(x.s1_leave, FALSE), x.s2_start, x.s2_end, COALESCE(x.s2_leave, FALSE),
+           COALESCE(x.preferred_days, '{}'), COALESCE(x.unavailable_days, '{}'), COALESCE(x.opt_out, FALSE),
+           NULLIF(TRIM(COALESCE(x.memo, '')), '')
+    FROM jsonb_populate_recordset(NULL::sca.duty_teachers, p_rows) x
+    WHERE COALESCE(TRIM(x.name), '') <> '';
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    INSERT INTO sca.duty_change_log (academic_year, target, action, summary, detail, reason, changed_by, changed_by_name)
+    VALUES (p_year, 'import', 'import',
+            CASE WHEN p_replace THEN format('엑셀로 명단 새로 등록 (%s명, 기존 %s명 교체)', v_count, v_removed)
+                 ELSE format('엑셀로 명단 추가 (%s명)', v_count) END,
+            jsonb_build_object('count', v_count, 'removed', v_removed, 'replace', p_replace),
+            '엑셀 업로드', auth.uid(), sca._duty_actor_name());
+    RETURN v_count;
+END;
+$fn$;
+
+
+-- ── 11-7. 감독 배정 ────────────────────────────────────────────────
+-- 그날 한 학습 공간의 감독 칸 (내부용, 감독표·자동 배정·서명이 모두 이 기준을 씀)
+--   · 세션 묶음마다 1칸. 묶음 앞뒤에 이어 붙은 특별 세션은
+--       duty_separate = FALSE → 그 묶음 칸의 감독 시간이 늘어남 (is_extended)
+--       duty_separate = TRUE  → 감독 칸을 따로 만듦 (group_key 'x' + 세션 id, is_extra)
+--   · 단독 특별 세션('s' + 세션 id)은 원래 따로 1칸
+--   · duty_start/duty_end: 감독할 시간, base_start/base_end: 원래 묶음 시간(늘어나기 전)
+CREATE OR REPLACE FUNCTION sca._duty_day_slots(p_date DATE, p_zone_id INTEGER)
+RETURNS TABLE (
+    group_key TEXT, group_name TEXT, duty_start TIMESTAMPTZ, duty_end TIMESTAMPTZ,
+    base_start TIMESTAMPTZ, base_end TIMESTAMPTZ, is_extended BOOLEAN, is_extra BOOLEAN, session_ids INTEGER[]
+)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+    WITH w AS (SELECT * FROM sca.session_group_windows(p_date, p_zone_id)),
+    s AS (
+        SELECT w.group_key AS gkey, w.group_name AS gname, w.core_start, w.core_end, se.id AS sid, se.name AS sname,
+               (se.one_off_date IS NOT NULL AND se.duty_separate AND w.group_key <> 's' || se.id::TEXT) AS sep,
+               (p_date + se.start_time) AT TIME ZONE 'Asia/Seoul' AS st,
+               (p_date + se.end_time)   AT TIME ZONE 'Asia/Seoul' AS en
+        FROM w CROSS JOIN LATERAL unnest(w.session_ids) AS u(sid)
+        JOIN sca.sessions se ON se.id = u.sid
+    )
+    SELECT s.gkey, s.gname,
+           MIN(s.st) FILTER (WHERE NOT s.sep), MAX(s.en) FILTER (WHERE NOT s.sep),
+           s.core_start, s.core_end,
+           (MIN(s.st) FILTER (WHERE NOT s.sep) < s.core_start OR MAX(s.en) FILTER (WHERE NOT s.sep) > s.core_end),
+           FALSE,
+           ARRAY_AGG(s.sid ORDER BY s.st) FILTER (WHERE NOT s.sep)
+    FROM s
+    GROUP BY s.gkey, s.gname, s.core_start, s.core_end
+    HAVING COUNT(*) FILTER (WHERE NOT s.sep) > 0
+    UNION ALL
+    SELECT 'x' || s.sid::TEXT, s.sname || ' (' || s.gname || ' 연장)', s.st, s.en, s.st, s.en, FALSE, TRUE, ARRAY[s.sid]
+    FROM s WHERE s.sep
+    ORDER BY 3;
+$fn$;
+
+-- 기간 안의 감독 칸 (운영하는 날 × 학습 공간 × 감독 칸). 학기는 운영 기간 기준(방학이면 NULL)
+--   core_start/core_end = 감독할 시간 (이어 붙은 특별 세션으로 늘어났으면 늘어난 시간)
+DROP FUNCTION IF EXISTS sca.duty_slots(DATE, DATE);
+CREATE FUNCTION sca.duty_slots(p_from DATE, p_to DATE)
+RETURNS TABLE (
+    slot_date DATE, zone_id INTEGER, zone_name TEXT, group_key TEXT, group_name TEXT,
+    core_start TIMESTAMPTZ, core_end TIMESTAMPTZ, session_ids INTEGER[], semester SMALLINT,
+    base_start TIMESTAMPTZ, base_end TIMESTAMPTZ, is_extended BOOLEAN, is_extra BOOLEAN
+)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+BEGIN
+    IF NOT sca.is_staff() THEN RAISE EXCEPTION '교사/관리자만 볼 수 있습니다.'; END IF;
+    IF p_to - p_from > 400 THEN RAISE EXCEPTION '한 번에 400일까지만 계산할 수 있습니다.'; END IF;
+    RETURN QUERY
+    SELECT d::DATE, z.id, z.name, w.group_key, w.group_name, w.duty_start, w.duty_end, w.session_ids,
+           (SELECT p.semester FROM sca.period_of_date(d::DATE) p),
+           w.base_start, w.base_end, w.is_extended, w.is_extra
+    FROM generate_series(p_from, p_to, INTERVAL '1 day') d
+    CROSS JOIN sca.zones z
+    CROSS JOIN LATERAL sca._duty_day_slots(d::DATE, z.id) w
+    WHERE z.is_active
+    ORDER BY 1, w.duty_start, z.id;
+END;
+$fn$;
+
+-- 자동 배정 확정
+--   p_fill_only = FALSE: 기간 안의 '서명 전' 칸을 지우고 새 배정으로 채움 (서명한 칸·지난 날짜·감독 없음 칸은 그대로)
+--   p_fill_only = TRUE : 이미 배정된 칸은 그대로 두고 빈 칸만 채움 (분기 중 특별 시간이 생겼을 때)
+--   p_rows: [{date, zone_id, group_key, group_name, slot_start, slot_end, duty_teacher_id, supervisor_name}]
+DROP FUNCTION IF EXISTS sca.duty_assign_apply(INTEGER, DATE, DATE, JSONB, TEXT);
+CREATE OR REPLACE FUNCTION sca.duty_assign_apply(p_year INTEGER, p_from DATE, p_to DATE, p_rows JSONB, p_reason TEXT, p_fill_only BOOLEAN DEFAULT FALSE)
+RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE v_removed INTEGER := 0; v_count INTEGER;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 확정할 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_reason), '') = '' THEN RAISE EXCEPTION '사유를 입력하세요.'; END IF;
+    IF p_from IS NULL OR p_to IS NULL OR p_to < p_from THEN RAISE EXCEPTION '기간을 확인하세요.'; END IF;
+
+    IF NOT COALESCE(p_fill_only, FALSE) THEN
+        DELETE FROM sca.supervision_assignments a
+        WHERE a.group_key IS NOT NULL AND a.date BETWEEN p_from AND p_to
+          AND a.signature_url IS NULL AND a.signed_at IS NULL AND NOT a.no_duty
+          AND a.date >= (NOW() AT TIME ZONE 'Asia/Seoul')::DATE;
+        GET DIAGNOSTICS v_removed = ROW_COUNT;
+    END IF;
+
+    INSERT INTO sca.supervision_assignments (date, zone_id, group_key, group_name, slot_start, slot_end,
+        duty_teacher_id, supervisor_name, academic_year, source)
+    SELECT x.date, x.zone_id, x.group_key, x.group_name, x.slot_start, x.slot_end,
+           x.duty_teacher_id, x.supervisor_name, p_year, 'auto'
+    FROM jsonb_to_recordset(p_rows) AS x(date DATE, zone_id INTEGER, group_key TEXT, group_name TEXT,
+                                         slot_start TIMESTAMPTZ, slot_end TIMESTAMPTZ, duty_teacher_id UUID, supervisor_name TEXT)
+    WHERE x.date BETWEEN p_from AND p_to AND x.date >= (NOW() AT TIME ZONE 'Asia/Seoul')::DATE
+    ON CONFLICT (date, zone_id, group_key) WHERE group_key IS NOT NULL DO NOTHING;   -- 이미 있는 칸은 건드리지 않음
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+
+    INSERT INTO sca.duty_change_log (academic_year, target, action, summary, detail, reason, changed_by, changed_by_name)
+    VALUES (p_year, 'assignment', 'auto',
+            CASE WHEN COALESCE(p_fill_only, FALSE)
+                 THEN format('빈 칸 자동 배정 %s ~ %s (%s칸 배정, 기존 배정 유지)', p_from, p_to, v_count)
+                 ELSE format('자동 배정 확정 %s ~ %s (%s칸 배정, 서명 전 %s칸 교체)', p_from, p_to, v_count, v_removed) END,
+            jsonb_build_object('from', p_from, 'to', p_to, 'count', v_count, 'removed', v_removed, 'fill_only', COALESCE(p_fill_only, FALSE)),
+            TRIM(p_reason), auth.uid(), sca._duty_actor_name());
+    RETURN v_count;
+END;
+$fn$;
+
+
+-- ── 11-8. 키오스크 감독자 서명 (로그인 없이, 키오스크 기기 열쇠로 확인) ──
+CREATE OR REPLACE FUNCTION sca._kiosk_check(p_kiosk_id UUID, p_secret TEXT)
+RETURNS sca.kiosks LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = sca, public, extensions AS $fn$
+DECLARE k sca.kiosks%ROWTYPE;
+BEGIN
+    SELECT * INTO k FROM sca.kiosks WHERE id = p_kiosk_id;
+    IF NOT FOUND OR k.secret_hash <> encode(extensions.digest(COALESCE(p_secret, ''), 'sha256'), 'hex') THEN
+        RAISE EXCEPTION '등록되지 않은 키오스크입니다. 관리자에게 다시 등록을 요청하세요.';
+    END IF;
+    IF NOT k.is_active THEN RAISE EXCEPTION '사용이 중지된 키오스크입니다.'; END IF;
+    RETURN k;
+END;
+$fn$;
+
+-- 오늘 감독 칸 (모든 학습 공간 × 운영 묶음 + 배정·서명 상태) 과 감독 교사 명단(이름 대조용)
+--  _duty_today_data / _duty_sign 은 키오스크(기기 열쇠)와 교사 휴대폰(로그인) 이 함께 쓰는 내부 함수
+--  키오스크는 오늘만, 휴대폰은 날짜를 골라 지난 날짜도 서명 가능(앞으로 올 날짜는 안 됨)
+DROP FUNCTION IF EXISTS sca._duty_today_data();
+DROP FUNCTION IF EXISTS sca.duty_today();
+DROP FUNCTION IF EXISTS sca._duty_sign(INTEGER, TEXT, TEXT, TEXT, TEXT);
+DROP FUNCTION IF EXISTS sca.duty_sign(INTEGER, TEXT, TEXT, TEXT);
+CREATE OR REPLACE FUNCTION sca._duty_today_data(p_date DATE)
+RETURNS JSONB LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    v_today DATE := p_date;
+    v_year INTEGER := (SELECT p.academic_year FROM sca.period_of_date(v_today) p);
+BEGIN
+    RETURN jsonb_build_object(
+        'today', v_today,
+        'is_today', v_today = (NOW() AT TIME ZONE 'Asia/Seoul')::DATE,
+        'slots', COALESCE((
+            SELECT jsonb_agg(x ORDER BY x->>'core_start', (x->>'zone_id')::INT) FROM (
+                SELECT jsonb_build_object(
+                    'zone_id', z.id, 'zone_name', z.name, 'group_key', w.group_key, 'group_name', w.group_name,
+                    'core_start', w.duty_start, 'core_end', w.duty_end,
+                    'base_start', w.base_start, 'base_end', w.base_end, 'is_extended', w.is_extended, 'is_extra', w.is_extra,
+                    'no_duty', COALESCE(a.no_duty, FALSE), 'no_duty_reason', a.no_duty_reason,
+                    'assignment_id', a.id, 'assigned_name', NULLIF(a.supervisor_name, ''),
+                    'signer_name', a.signer_name, 'signed_at', a.signed_at, 'signature_url', a.signature_url) AS x
+                FROM sca.zones z
+                CROSS JOIN LATERAL sca._duty_day_slots(v_today, z.id) w
+                LEFT JOIN sca.supervision_assignments a ON a.date = v_today AND a.zone_id = z.id AND a.group_key = w.group_key
+                WHERE z.is_active
+            ) t), '[]'::jsonb),
+        'roster', COALESCE((
+            SELECT jsonb_agg(jsonb_build_object('id', d.id, 'name', d.name, 'department', d.department) ORDER BY d.name)
+            FROM sca.duty_teachers d WHERE d.academic_year = v_year), '[]'::jsonb)
+    );
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION sca.kiosk_duty_today(p_kiosk_id UUID, p_secret TEXT)
+RETURNS JSONB LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE k sca.kiosks;
+BEGIN
+    k := sca._kiosk_check(p_kiosk_id, p_secret);
+    RETURN sca._duty_today_data((NOW() AT TIME ZONE 'Asia/Seoul')::DATE) || jsonb_build_object('kiosk_zone_id', k.zone_id);
+END;
+$fn$;
+
+-- 교사 휴대폰(교사·관리자 로그인)용
+CREATE OR REPLACE FUNCTION sca.duty_today(p_date DATE DEFAULT NULL)
+RETURNS JSONB LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE v_date DATE := COALESCE(p_date, (NOW() AT TIME ZONE 'Asia/Seoul')::DATE);
+BEGIN
+    IF NOT sca.is_staff() THEN RAISE EXCEPTION '교사 로그인이 필요합니다.'; END IF;
+    IF v_date > (NOW() AT TIME ZONE 'Asia/Seoul')::DATE THEN RAISE EXCEPTION '앞으로 올 날짜에는 서명할 수 없습니다.'; END IF;
+    RETURN sca._duty_today_data(v_date);
+END;
+$fn$;
+
+-- 서명 저장 (재서명이면 덮어씀). 배정이 없던 칸이면 새로 만듦. 명단에 같은 이름이 한 명이면 그 교사로 연결
+CREATE OR REPLACE FUNCTION sca._duty_sign(
+    p_date DATE, p_zone_id INTEGER, p_group_key TEXT, p_signer_name TEXT, p_signature_url TEXT, p_source TEXT
+)
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    v_today DATE := p_date;
+    v_year INTEGER := (SELECT p.academic_year FROM sca.period_of_date(v_today) p);
+    w RECORD;
+    v_name TEXT := TRIM(COALESCE(p_signer_name, ''));
+    v_tid UUID;
+    v_old TEXT;
+    v_id UUID;
+BEGIN
+    IF v_today IS NULL OR v_today > (NOW() AT TIME ZONE 'Asia/Seoul')::DATE THEN RAISE EXCEPTION '앞으로 올 날짜에는 서명할 수 없습니다.'; END IF;
+    IF v_name = '' THEN RAISE EXCEPTION '이름을 입력하세요.'; END IF;
+    IF COALESCE(p_signature_url, '') = '' THEN RAISE EXCEPTION '서명이 없습니다.'; END IF;
+    SELECT * INTO w FROM sca._duty_day_slots(v_today, p_zone_id) g WHERE g.group_key = p_group_key;
+    IF NOT FOUND THEN RAISE EXCEPTION '그날 운영하는 감독 시간이 아닙니다.'; END IF;
+
+    IF (SELECT count(*) FROM sca.duty_teachers d WHERE d.academic_year = v_year AND d.name = v_name) = 1 THEN
+        SELECT d.id INTO v_tid FROM sca.duty_teachers d WHERE d.academic_year = v_year AND d.name = v_name;
+    END IF;
+
+    SELECT a.id, a.signature_url INTO v_id, v_old FROM sca.supervision_assignments a
+    WHERE a.date = v_today AND a.zone_id = p_zone_id AND a.group_key = p_group_key;
+    IF v_id IS NULL THEN
+        INSERT INTO sca.supervision_assignments (date, zone_id, group_key, group_name, slot_start, slot_end,
+            supervisor_name, academic_year, source, signer_name, signer_teacher_id, signed_at, signature_url)
+        VALUES (v_today, p_zone_id, p_group_key, w.group_name, w.duty_start, w.duty_end,
+            v_name, v_year, p_source, v_name, v_tid, NOW(), p_signature_url)
+        RETURNING id INTO v_id;
+    ELSE
+        UPDATE sca.supervision_assignments
+        SET signer_name = v_name, signer_teacher_id = v_tid, signed_at = NOW(), signature_url = p_signature_url,
+            -- 감독 없음 칸에 서명 → 배정 없이 그 자리에서 서명한 칸과 같게 (배정·교대 통계에 넣지 않음)
+            source = CASE WHEN no_duty THEN p_source ELSE source END,
+            no_duty = FALSE, supervisor_name = COALESCE(NULLIF(supervisor_name, ''), v_name), updated_at = NOW()
+        WHERE id = v_id;
+    END IF;
+    RETURN jsonb_build_object('id', v_id, 'old_signature_url', v_old, 'in_roster', v_tid IS NOT NULL);
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION sca.kiosk_duty_sign(
+    p_kiosk_id UUID, p_secret TEXT, p_zone_id INTEGER, p_group_key TEXT,
+    p_signer_name TEXT, p_signature_url TEXT
+)
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE k sca.kiosks;
+BEGIN
+    k := sca._kiosk_check(p_kiosk_id, p_secret);
+    RETURN sca._duty_sign((NOW() AT TIME ZONE 'Asia/Seoul')::DATE, p_zone_id, p_group_key, p_signer_name, p_signature_url, 'kiosk');
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION sca.duty_sign(
+    p_zone_id INTEGER, p_group_key TEXT, p_signer_name TEXT, p_signature_url TEXT, p_date DATE DEFAULT NULL
+)
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+BEGIN
+    IF NOT sca.is_staff() THEN RAISE EXCEPTION '교사 로그인이 필요합니다.'; END IF;
+    RETURN sca._duty_sign(COALESCE(p_date, (NOW() AT TIME ZONE 'Asia/Seoul')::DATE), p_zone_id, p_group_key, p_signer_name, p_signature_url, 'mobile');
+END;
+$fn$;
+
+
+-- ── 11-9. 감독표 관리 (관리자: 칸별 바꾸기, 이어받기, 명단 연결, 서명 지우기 — 모두 사유와 기록) ──
+CREATE OR REPLACE FUNCTION sca._duty_slot_label(p_date DATE, p_zone_id INTEGER, p_group_name TEXT)
+RETURNS TEXT LANGUAGE sql STABLE SECURITY DEFINER SET search_path = sca, public AS $fn$
+    SELECT to_char(p_date, 'FMMM/FMDD') || ' ' || COALESCE((SELECT z.name FROM sca.zones z WHERE z.id = p_zone_id), '') || ' ' || COALESCE(p_group_name, '');
+$fn$;
+
+-- 한 칸의 감독 교사 바꾸기 (p_teacher_id 가 NULL 이면 배정 비우기)
+CREATE OR REPLACE FUNCTION sca.duty_slot_set(p_date DATE, p_zone_id INTEGER, p_group_key TEXT, p_teacher_id UUID, p_reason TEXT)
+RETURNS UUID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    a sca.supervision_assignments%ROWTYPE;
+    t sca.duty_teachers%ROWTYPE;
+    w RECORD;
+    v_before JSONB;
+    v_id UUID;
+    v_label TEXT;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 바꿀 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_reason), '') = '' THEN RAISE EXCEPTION '변경 사유를 입력하세요.'; END IF;
+    IF p_teacher_id IS NOT NULL THEN
+        SELECT * INTO t FROM sca.duty_teachers WHERE id = p_teacher_id;
+        IF NOT FOUND THEN RAISE EXCEPTION '교사를 찾을 수 없습니다.'; END IF;
+    END IF;
+    SELECT * INTO a FROM sca.supervision_assignments x WHERE x.date = p_date AND x.zone_id = p_zone_id AND x.group_key = p_group_key;
+    SELECT * INTO w FROM sca._duty_day_slots(p_date, p_zone_id) g WHERE g.group_key = p_group_key;
+    IF a.id IS NULL AND w.group_key IS NULL THEN RAISE EXCEPTION '그날 운영하는 감독 시간이 아닙니다.'; END IF;
+    v_label := sca._duty_slot_label(p_date, p_zone_id, COALESCE(a.group_name, w.group_name));
+
+    IF a.id IS NULL THEN
+        IF p_teacher_id IS NULL THEN RETURN NULL; END IF;
+        INSERT INTO sca.supervision_assignments (date, zone_id, group_key, group_name, slot_start, slot_end,
+            duty_teacher_id, supervisor_name, academic_year, source)
+        VALUES (p_date, p_zone_id, p_group_key, w.group_name, w.duty_start, w.duty_end,
+            t.id, t.name, t.academic_year, 'manual')
+        RETURNING id INTO v_id;
+    ELSE
+        v_before := to_jsonb(a);
+        v_id := a.id;
+        IF p_teacher_id IS NULL THEN
+            IF a.no_duty THEN
+                NULL;   -- 감독 없음 칸은 그대로 (해제는 duty_slot_none)
+            ELSIF a.signature_url IS NOT NULL OR a.signed_at IS NOT NULL THEN
+                UPDATE sca.supervision_assignments SET duty_teacher_id = NULL, supervisor_name = COALESCE(a.signer_name, a.supervisor_name),
+                    source = 'manual', updated_at = NOW() WHERE id = a.id;
+            ELSE
+                DELETE FROM sca.supervision_assignments WHERE id = a.id;
+            END IF;
+        ELSE
+            UPDATE sca.supervision_assignments SET duty_teacher_id = t.id, supervisor_name = t.name,
+                academic_year = COALESCE(academic_year, t.academic_year), source = 'manual',
+                no_duty = FALSE, no_duty_reason = NULL,
+                slot_start = COALESCE(w.duty_start, slot_start), slot_end = COALESCE(w.duty_end, slot_end), updated_at = NOW()
+            WHERE id = a.id;
+        END IF;
+    END IF;
+
+    INSERT INTO sca.duty_change_log (academic_year, target, target_id, action, summary, detail, reason, changed_by, changed_by_name)
+    VALUES (COALESCE(t.academic_year, a.academic_year, (SELECT p.academic_year FROM sca.period_of_date(p_date) p)),
+            'assignment', v_id,
+            CASE WHEN p_teacher_id IS NULL THEN 'clear' ELSE 'manual' END,
+            v_label || ': ' || COALESCE(a.supervisor_name, '(없음)') || ' → ' || COALESCE(t.name, '(비움)'),
+            jsonb_build_object('before', v_before, 'date', p_date, 'zone_id', p_zone_id, 'group_key', p_group_key, 'teacher_id', p_teacher_id),
+            TRIM(p_reason), auth.uid(), sca._duty_actor_name());
+    RETURN v_id;
+END;
+$fn$;
+
+-- 감독 없음 표시/해제 (관리자): 이 칸은 감독 없이 운영 → 배정 없음·미서명으로 세지 않고, 자동 배정도 채우지 않음
+--   이미 서명한 칸은 감독 없음으로 바꿀 수 없음 (서명을 먼저 지움)
+CREATE OR REPLACE FUNCTION sca.duty_slot_none(p_date DATE, p_zone_id INTEGER, p_group_key TEXT, p_on BOOLEAN, p_reason TEXT)
+RETURNS UUID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    a sca.supervision_assignments%ROWTYPE;
+    w RECORD;
+    v_id UUID;
+    v_year INTEGER := (SELECT p.academic_year FROM sca.period_of_date(p_date) p);
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 바꿀 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_reason), '') = '' THEN RAISE EXCEPTION '사유를 입력하세요.'; END IF;
+    SELECT * INTO a FROM sca.supervision_assignments x WHERE x.date = p_date AND x.zone_id = p_zone_id AND x.group_key = p_group_key;
+    SELECT * INTO w FROM sca._duty_day_slots(p_date, p_zone_id) g WHERE g.group_key = p_group_key;
+    IF a.id IS NULL AND w.group_key IS NULL THEN RAISE EXCEPTION '그날 운영하는 감독 시간이 아닙니다.'; END IF;
+
+    IF COALESCE(p_on, FALSE) THEN
+        IF a.signature_url IS NOT NULL OR a.signed_at IS NOT NULL THEN
+            RAISE EXCEPTION '이미 서명한 칸입니다. 감독 없음으로 바꾸려면 서명을 먼저 지우세요.';
+        END IF;
+        IF a.id IS NULL THEN
+            INSERT INTO sca.supervision_assignments (date, zone_id, group_key, group_name, slot_start, slot_end,
+                supervisor_name, academic_year, source, no_duty, no_duty_reason)
+            VALUES (p_date, p_zone_id, p_group_key, w.group_name, w.duty_start, w.duty_end,
+                '', v_year, 'none', TRUE, TRIM(p_reason))
+            RETURNING id INTO v_id;
+        ELSE
+            UPDATE sca.supervision_assignments SET duty_teacher_id = NULL, supervisor_name = '', source = 'none',
+                no_duty = TRUE, no_duty_reason = TRIM(p_reason), updated_at = NOW()
+            WHERE id = a.id;
+            v_id := a.id;
+        END IF;
+    ELSE
+        IF a.id IS NULL OR NOT a.no_duty THEN RETURN a.id; END IF;
+        DELETE FROM sca.supervision_assignments WHERE id = a.id;   -- 다시 '배정 없음' 칸으로
+    END IF;
+
+    INSERT INTO sca.duty_change_log (academic_year, target, target_id, action, summary, detail, reason, changed_by, changed_by_name)
+    VALUES (COALESCE(a.academic_year, v_year), 'assignment', COALESCE(v_id, a.id),
+            CASE WHEN COALESCE(p_on, FALSE) THEN 'none' ELSE 'none_off' END,
+            sca._duty_slot_label(p_date, p_zone_id, COALESCE(a.group_name, w.group_name)) || ': '
+                || CASE WHEN COALESCE(p_on, FALSE) THEN '감독 없음으로 정함' || COALESCE(' (배정: ' || NULLIF(a.supervisor_name, '') || ' → 해제)', '')
+                        ELSE '감독 없음 해제' END,
+            jsonb_build_object('before', to_jsonb(a), 'date', p_date, 'zone_id', p_zone_id, 'group_key', p_group_key),
+            TRIM(p_reason), auth.uid(), sca._duty_actor_name());
+    RETURN COALESCE(v_id, a.id);
+END;
+$fn$;
+
+-- 이어받기: p_from 교사의 p_start 이후 '서명 전' 감독을 모두 p_to 교사에게 넘김
+CREATE OR REPLACE FUNCTION sca.duty_handover(p_from UUID, p_to UUID, p_start DATE, p_reason TEXT)
+RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    f sca.duty_teachers%ROWTYPE;
+    t sca.duty_teachers%ROWTYPE;
+    v_count INTEGER;
+    v_dates JSONB;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 바꿀 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_reason), '') = '' THEN RAISE EXCEPTION '변경 사유를 입력하세요.'; END IF;
+    SELECT * INTO f FROM sca.duty_teachers WHERE id = p_from;
+    SELECT * INTO t FROM sca.duty_teachers WHERE id = p_to;
+    IF f.id IS NULL OR t.id IS NULL THEN RAISE EXCEPTION '교사를 찾을 수 없습니다.'; END IF;
+    IF f.id = t.id THEN RAISE EXCEPTION '같은 교사입니다.'; END IF;
+    IF p_start IS NULL THEN RAISE EXCEPTION '시작 날짜를 고르세요.'; END IF;
+
+    WITH u AS (
+        UPDATE sca.supervision_assignments a
+        SET duty_teacher_id = t.id, supervisor_name = t.name, source = 'handover', updated_at = NOW()
+        WHERE a.duty_teacher_id = f.id AND a.date >= p_start
+          AND a.signature_url IS NULL AND a.signed_at IS NULL
+        RETURNING a.date
+    )
+    SELECT count(*), COALESCE(jsonb_agg(u.date ORDER BY u.date), '[]'::jsonb) INTO v_count, v_dates FROM u;
+
+    INSERT INTO sca.duty_change_log (academic_year, target, target_id, action, summary, detail, reason, changed_by, changed_by_name)
+    VALUES (t.academic_year, 'assignment', t.id, 'handover',
+            format('이어받기: %s → %s (%s 이후 %s칸)', f.name, t.name, p_start, v_count),
+            jsonb_build_object('from', f.id, 'from_name', f.name, 'to', t.id, 'to_name', t.name, 'start', p_start, 'dates', v_dates),
+            TRIM(p_reason), auth.uid(), sca._duty_actor_name());
+    RETURN v_count;
+END;
+$fn$;
+
+-- 서명한 사람을 명단의 교사와 연결 (명단에 없는 이름·동명이인으로 서명한 경우). p_teacher_id NULL 이면 연결 해제
+CREATE OR REPLACE FUNCTION sca.duty_link_signer(p_id UUID, p_teacher_id UUID, p_reason TEXT)
+RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE a sca.supervision_assignments%ROWTYPE; t sca.duty_teachers%ROWTYPE;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 바꿀 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_reason), '') = '' THEN RAISE EXCEPTION '변경 사유를 입력하세요.'; END IF;
+    SELECT * INTO a FROM sca.supervision_assignments WHERE id = p_id;
+    IF NOT FOUND THEN RAISE EXCEPTION '감독 칸을 찾을 수 없습니다.'; END IF;
+    IF a.signature_url IS NULL AND a.signed_at IS NULL THEN RAISE EXCEPTION '서명하지 않은 칸입니다.'; END IF;
+    IF p_teacher_id IS NOT NULL THEN
+        SELECT * INTO t FROM sca.duty_teachers WHERE id = p_teacher_id;
+        IF NOT FOUND THEN RAISE EXCEPTION '교사를 찾을 수 없습니다.'; END IF;
+    END IF;
+    UPDATE sca.supervision_assignments SET signer_teacher_id = p_teacher_id, updated_at = NOW() WHERE id = p_id;
+    INSERT INTO sca.duty_change_log (academic_year, target, target_id, action, summary, detail, reason, changed_by, changed_by_name)
+    VALUES (COALESCE(t.academic_year, a.academic_year), 'assignment', p_id, 'link',
+            sca._duty_slot_label(a.date, a.zone_id, a.group_name) || ': 서명자 ''' || COALESCE(a.signer_name, '') || ''' → '
+                || COALESCE(t.name || COALESCE(' (' || t.department || ')', '') || ' 교사로 연결', '연결 해제'),
+            jsonb_build_object('before_teacher_id', a.signer_teacher_id, 'teacher_id', p_teacher_id),
+            TRIM(p_reason), auth.uid(), sca._duty_actor_name());
+END;
+$fn$;
+
+-- 서명 지우기 (잘못 서명한 경우). 배정 없이 서명만으로 생긴 칸이면 칸째 지움. 예전 서명 그림 주소를 돌려줌
+CREATE OR REPLACE FUNCTION sca.duty_sign_clear(p_id UUID, p_reason TEXT)
+RETURNS TEXT LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE a sca.supervision_assignments%ROWTYPE;
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 지울 수 있습니다.'; END IF;
+    IF COALESCE(TRIM(p_reason), '') = '' THEN RAISE EXCEPTION '사유를 입력하세요.'; END IF;
+    SELECT * INTO a FROM sca.supervision_assignments WHERE id = p_id;
+    IF NOT FOUND THEN RAISE EXCEPTION '감독 칸을 찾을 수 없습니다.'; END IF;
+    IF a.source IN ('kiosk', 'mobile') THEN
+        DELETE FROM sca.supervision_assignments WHERE id = p_id;
+    ELSE
+        UPDATE sca.supervision_assignments SET signer_name = NULL, signer_teacher_id = NULL, signed_at = NULL,
+            signature_url = NULL, updated_at = NOW() WHERE id = p_id;
+    END IF;
+    INSERT INTO sca.duty_change_log (academic_year, target, target_id, action, summary, detail, reason, changed_by, changed_by_name)
+    VALUES (a.academic_year, 'assignment', p_id, 'unsign',
+            sca._duty_slot_label(a.date, a.zone_id, a.group_name) || ': ' || COALESCE(a.signer_name, a.supervisor_name, '') || ' 서명 지움',
+            jsonb_build_object('before', to_jsonb(a)), TRIM(p_reason), auth.uid(), sca._duty_actor_name());
+    RETURN a.signature_url;
+END;
+$fn$;
+
+
+-- ── 11-9. 학년도 초기화 (환경 설정 → 학년도 초기화, 관리자) ─────────────
+-- 학년도 = p_year-03-01 ~ (p_year+1)-02-말일. 고른 항목만 지웁니다.
+--   p_parts: 'attendance' 입·퇴실·출결 확정·3회 누락 해제·(예전) 예약/학습 계획
+--            'duty'       감독표·서명·감독 변경 기록·감독 배정 설정
+--            'duty_teachers' 감독 배정 후보 명단
+--            'schedule'   운영 기간·학기, 휴무일, 날짜별 세션 조정, 특별 세션
+--            'students'   학생 명단 전체 (휴대폰 등록·서약 포함, 학년도와 관계없이 모든 학생과 그 입·퇴실 기록)
+--   남기는 것: 학습 공간·좌석 배치·세션 시간표·세션 묶음·요일 설정, 키오스크, 환경 설정
+--   p_dry_run = TRUE 면 지울 건수만 계산하고 아무것도 지우지 않음 (미리 보기)
+--   실제로 지우면 지운 줄의 서명 그림 주소를 'files' 로 돌려줌 → 화면이 저장소(Storage)에서 그 파일을 지움
+--     (SQL 로 storage.objects 를 직접 지우면 파일이 남으므로 Storage API 로 지워야 함)
+--   실제로 지울 때는 p_confirm 에 'YYYY학년도 초기화' 를 정확히 입력해야 함
+CREATE OR REPLACE FUNCTION sca.reset_academic_year(p_year INTEGER, p_parts TEXT[], p_confirm TEXT DEFAULT NULL, p_dry_run BOOLEAN DEFAULT TRUE)
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = sca, public AS $fn$
+DECLARE
+    v_from DATE := make_date(p_year, 3, 1);
+    v_to   DATE := make_date(p_year + 1, 3, 1) - 1;
+    v_counts JSONB := '{}'::jsonb;
+    n INTEGER;
+    has_att BOOLEAN := 'attendance' = ANY(p_parts);
+    has_duty BOOLEAN := 'duty' = ANY(p_parts);
+    has_dt BOOLEAN := 'duty_teachers' = ANY(p_parts);
+    has_sch BOOLEAN := 'schedule' = ANY(p_parts);
+    has_stu BOOLEAN := 'students' = ANY(p_parts);
+    v_files TEXT[] := '{}';       -- 지운 줄에 붙어 있던 서명 그림 주소 (화면이 저장소에서 지움)
+    v_sig TEXT[];
+BEGIN
+    IF NOT sca.is_admin() THEN RAISE EXCEPTION '관리자만 초기화할 수 있습니다.'; END IF;
+    IF p_year IS NULL OR p_year < 2000 OR p_year > 2100 THEN RAISE EXCEPTION '학년도를 확인하세요.'; END IF;
+    IF COALESCE(array_length(p_parts, 1), 0) = 0 THEN RAISE EXCEPTION '지울 항목을 하나 이상 고르세요.'; END IF;
+    IF NOT p_dry_run AND COALESCE(TRIM(p_confirm), '') <> p_year || '학년도 초기화' THEN
+        RAISE EXCEPTION '확인 문구가 다릅니다. ''%학년도 초기화'' 라고 정확히 입력하세요.', p_year;
+    END IF;
+
+    BEGIN
+        -- 입·퇴실 기록을 지울 때 '지난 날 다시 확정' 트리거가 다른 학년도 확정 기록을 다시 계산하지 않도록 잠시 끔
+        ALTER TABLE sca.visits DISABLE TRIGGER trg_sca_visits_refinalize_del;
+
+        IF has_att THEN
+            DELETE FROM sca.attendance_days WHERE report_date BETWEEN v_from AND v_to;
+            DELETE FROM sca.attendance_daily WHERE report_date BETWEEN v_from AND v_to OR academic_year = p_year;
+            GET DIAGNOSTICS n = ROW_COUNT; v_counts := v_counts || jsonb_build_object('출결 확정 기록', n);
+            DELETE FROM sca.strike_releases WHERE period_start BETWEEN v_from AND v_to;
+            GET DIAGNOSTICS n = ROW_COUNT; v_counts := v_counts || jsonb_build_object('3회 누락 해제 기록', n);
+            DELETE FROM sca.seat_occupancy o USING sca.visits v
+             WHERE o.visit_id = v.id AND (v.check_in_at AT TIME ZONE 'Asia/Seoul')::DATE BETWEEN v_from AND v_to;
+            DELETE FROM sca.visits WHERE (check_in_at AT TIME ZONE 'Asia/Seoul')::DATE BETWEEN v_from AND v_to;
+            GET DIAGNOSTICS n = ROW_COUNT; v_counts := v_counts || jsonb_build_object('입·퇴실 기록', n);
+            DELETE FROM sca.study_plans WHERE date BETWEEN v_from AND v_to;
+            DELETE FROM sca.bookings WHERE date BETWEEN v_from AND v_to;
+            GET DIAGNOSTICS n = ROW_COUNT; v_counts := v_counts || jsonb_build_object('(예전) 예약 기록', n);
+            DELETE FROM sca.scan_passes WHERE expires_at < NOW();
+            DELETE FROM sca.qr_tokens WHERE expires_at < NOW();
+        END IF;
+
+        IF has_duty THEN
+            WITH d AS (
+                DELETE FROM sca.supervision_assignments WHERE date BETWEEN v_from AND v_to OR academic_year = p_year
+                RETURNING signature_url
+            )
+            SELECT count(*), COALESCE(array_agg(signature_url) FILTER (WHERE COALESCE(signature_url, '') <> ''), '{}')
+              INTO n, v_sig FROM d;
+            v_files := v_files || v_sig;
+            v_counts := v_counts || jsonb_build_object('감독표·서명', n);
+            DELETE FROM sca.duty_change_log WHERE academic_year = p_year;
+            GET DIAGNOSTICS n = ROW_COUNT; v_counts := v_counts || jsonb_build_object('감독 변경 기록', n);
+            DELETE FROM sca.configs WHERE key = 'duty_settings_' || p_year;
+        END IF;
+
+        IF has_dt THEN
+            DELETE FROM sca.duty_teachers WHERE academic_year = p_year;
+            GET DIAGNOSTICS n = ROW_COUNT; v_counts := v_counts || jsonb_build_object('감독 배정 후보', n);
+        END IF;
+
+        IF has_sch THEN
+            DELETE FROM sca.operation_quarters WHERE academic_year = p_year;
+            GET DIAGNOSTICS n = ROW_COUNT; v_counts := v_counts || jsonb_build_object('운영 기간', n);
+            DELETE FROM sca.operation_exceptions WHERE exception_date BETWEEN v_from AND v_to;
+            GET DIAGNOSTICS n = ROW_COUNT; v_counts := v_counts || jsonb_build_object('휴무일', n);
+            DELETE FROM sca.session_date_overrides WHERE override_date BETWEEN v_from AND v_to;
+            GET DIAGNOSTICS n = ROW_COUNT; v_counts := v_counts || jsonb_build_object('날짜별 세션 조정', n);
+            -- 특별 세션 (예전 예약·학습 계획·감독 칸이 가리키는 것은 남김)
+            DELETE FROM sca.session_operating_days d USING sca.sessions s
+             WHERE d.session_id = s.id AND s.one_off_date BETWEEN v_from AND v_to;
+            DELETE FROM sca.sessions s
+             WHERE s.one_off_date BETWEEN v_from AND v_to
+               AND NOT EXISTS (SELECT 1 FROM sca.bookings b WHERE b.session_id = s.id)
+               AND NOT EXISTS (SELECT 1 FROM sca.study_plans p WHERE p.session_id = s.id)
+               AND NOT EXISTS (SELECT 1 FROM sca.supervision_assignments a WHERE a.session_id = s.id);
+            GET DIAGNOSTICS n = ROW_COUNT; v_counts := v_counts || jsonb_build_object('특별 세션', n);
+        END IF;
+
+        IF has_stu THEN
+            DELETE FROM sca.seat_occupancy;
+            DELETE FROM sca.visits;
+            GET DIAGNOSTICS n = ROW_COUNT;
+            IF n > 0 THEN v_counts := v_counts || jsonb_build_object('입·퇴실 기록 (학생 명단과 함께)', n); END IF;
+            DELETE FROM sca.study_plans WHERE student_id IS NOT NULL;
+            DELETE FROM sca.bookings WHERE student_id IS NOT NULL;
+            DELETE FROM sca.profiles_student;   -- 휴대폰 등록·변경 기록·3회 누락 해제 기록도 함께 지워짐
+            WITH d AS (
+                DELETE FROM sca.applicant_pool WHERE role IN ('student', 'parent', 'applicant')
+                RETURNING student_signature, parent_signature
+            )
+            SELECT count(*),
+                   COALESCE(array_agg(student_signature) FILTER (WHERE COALESCE(student_signature, '') <> ''), '{}')
+                || COALESCE(array_agg(parent_signature) FILTER (WHERE COALESCE(parent_signature, '') <> ''), '{}')
+              INTO n, v_sig FROM d;
+            v_files := v_files || v_sig;
+            v_counts := v_counts || jsonb_build_object('학생 명단', n);
+        END IF;
+
+        IF COALESCE(array_length(v_files, 1), 0) > 0 THEN
+            v_counts := v_counts || jsonb_build_object('서명 그림 파일', array_length(v_files, 1));
+        END IF;
+
+        ALTER TABLE sca.visits ENABLE TRIGGER trg_sca_visits_refinalize_del;
+
+        IF p_dry_run THEN
+            RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'sca_dry_run';   -- 지운 것을 모두 되돌리고 건수만 돌려줌
+        END IF;
+    EXCEPTION WHEN raise_exception THEN
+        IF SQLERRM <> 'sca_dry_run' THEN RAISE; END IF;
+    END;
+
+    IF NOT p_dry_run THEN
+        INSERT INTO sca.configs (key, value, updated_at)
+        VALUES ('year_reset_' || p_year,
+                jsonb_build_object('at', NOW(), 'by', auth.uid(), 'parts', to_jsonb(p_parts), 'counts', v_counts), NOW())
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
+    END IF;
+    RETURN jsonb_build_object('year', p_year, 'from', v_from, 'to', v_to, 'dry_run', p_dry_run, 'counts', v_counts,
+                              'files', CASE WHEN p_dry_run THEN '[]'::jsonb ELSE to_jsonb(v_files) END);
+END;
+$fn$;
 
 
 -- ── 12. 함수 실행 권한 ─────────────────────────────────────────────
@@ -901,6 +2540,43 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA sca TO anon, authenticated, service_rol
 REVOKE EXECUTE ON FUNCTION sca._get_pass(UUID, TEXT) FROM anon, authenticated, public;
 REVOKE EXECUTE ON FUNCTION sca._scan_state(sca.scan_passes) FROM anon, authenticated, public;
 REVOKE EXECUTE ON FUNCTION sca.close_stale_visits(INTEGER, UUID) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._attendance_report(DATE, DATE, INTEGER) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca.finalize_day(DATE, INTEGER) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._finalize_pending(INTEGER, INTEGER) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca.auto_cleanup() FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._refinalize_if_done(DATE, INTEGER) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._staff_note(TEXT, TEXT, TEXT, TEXT) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._strike_list(UUID) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca.strike_status(UUID) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._duty_actor_name() FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._kiosk_check(UUID, TEXT) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._duty_slot_label(DATE, INTEGER, TEXT) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._duty_today_data(DATE) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._duty_day_slots(DATE, INTEGER) FROM anon, authenticated, public;
+REVOKE EXECUTE ON FUNCTION sca._duty_sign(DATE, INTEGER, TEXT, TEXT, TEXT, TEXT) FROM anon, authenticated, public;
+
+
+-- ── 12-1. 서명 그림 저장소 권한 (보기·올리기는 누구나, 덮어쓰기·지우기는 교사·관리자만) ──
+--  키오스크(로그인 없음)와 이용 신청(학생)도 서명을 올릴 수 있어야 해서 올리기는 열어 둠
+DO $$
+BEGIN
+    DROP POLICY IF EXISTS "sca signatures access" ON storage.objects;
+    DROP POLICY IF EXISTS "sca signatures read" ON storage.objects;
+    DROP POLICY IF EXISTS "sca signatures upload" ON storage.objects;
+    DROP POLICY IF EXISTS "sca signatures staff update" ON storage.objects;
+    DROP POLICY IF EXISTS "sca signatures staff delete" ON storage.objects;
+    CREATE POLICY "sca signatures read" ON storage.objects FOR SELECT TO public
+        USING (bucket_id IN ('sca-student-signatures', 'sca-parent-signatures', 'sca-signatures'));
+    CREATE POLICY "sca signatures upload" ON storage.objects FOR INSERT TO public
+        WITH CHECK (bucket_id IN ('sca-student-signatures', 'sca-parent-signatures', 'sca-signatures'));
+    CREATE POLICY "sca signatures staff update" ON storage.objects FOR UPDATE TO authenticated
+        USING (bucket_id IN ('sca-student-signatures', 'sca-parent-signatures', 'sca-signatures') AND sca.is_staff())
+        WITH CHECK (bucket_id IN ('sca-student-signatures', 'sca-parent-signatures', 'sca-signatures') AND sca.is_staff());
+    CREATE POLICY "sca signatures staff delete" ON storage.objects FOR DELETE TO authenticated
+        USING (bucket_id IN ('sca-student-signatures', 'sca-parent-signatures', 'sca-signatures') AND sca.is_staff());
+EXCEPTION WHEN undefined_table OR invalid_schema_name THEN
+    RAISE NOTICE 'storage 스키마가 없어 건너뜁니다.';
+END $$;
 
 
 -- ── 13. 실시간 반영 등록 (좌석 사용 현황, 키오스크 스캔 신호) ────────
@@ -913,9 +2589,41 @@ EXCEPTION WHEN undefined_object THEN
 END $$;
 
 
--- ── 14. 확인용 (결과에 새 테이블 10개가 보이면 성공) ────────────────
-SELECT table_name FROM information_schema.tables
+-- ── 13-2. 서버 자동 정리 예약 (pg_cron, 10분마다 sca.auto_cleanup) ──────
+--  키오스크가 꺼져 있어도 퇴실 누락 처리(스트라이크)·좌석 반환·출결 확정이 늦어도 00:10 안에 끝남
+--  pg_cron 을 쓸 수 없으면 건너뜀 (Supabase → Database → Extensions 에서 pg_cron 을 켠 뒤 이 파일을 다시 실행)
+DO $$
+BEGIN
+    BEGIN
+        CREATE EXTENSION IF NOT EXISTS pg_cron WITH SCHEMA pg_catalog;   -- Supabase 권장 방식
+    EXCEPTION WHEN OTHERS THEN
+        RAISE NOTICE 'pg_cron 을 켤 수 없어 자동 정리 예약을 건너뜁니다: %', SQLERRM;
+        RETURN;
+    END;
+    PERFORM cron.unschedule(jobid) FROM cron.job WHERE jobname = 'sca-auto-cleanup';
+    PERFORM cron.schedule('sca-auto-cleanup', '*/10 * * * *', 'SELECT sca.auto_cleanup()');
+    RAISE NOTICE '자동 정리 예약 완료: 10분마다 sca.auto_cleanup()';
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE '자동 정리 예약을 건너뜁니다: %', SQLERRM;
+END $$;
+
+
+-- ── 14. 확인용 (결과: 테이블 15개 + 최근 추가한 함수 22개 = 37줄이 보이면 성공) ──
+SELECT '테이블' AS 종류, table_name AS 이름
+FROM information_schema.tables
 WHERE table_schema = 'sca'
   AND table_name IN ('session_groups', 'kiosks', 'kiosk_signals', 'qr_tokens', 'scan_passes',
-                     'student_devices', 'device_changes', 'visits', 'seat_occupancy', 'session_date_overrides')
-ORDER BY table_name;
+                     'student_devices', 'device_changes', 'visits', 'seat_occupancy', 'session_date_overrides',
+                     'attendance_daily', 'attendance_days', 'strike_releases',
+                     'duty_teachers', 'duty_change_log')
+UNION ALL
+SELECT DISTINCT '함수', routine_name
+FROM information_schema.routines
+WHERE routine_schema = 'sca'
+  AND routine_name IN ('kiosk_rename', 'kiosk_delete', 'mask_name', 'study_ranking', 'student_overview',
+                       'strike_status', 'strike_overview', 'strike_release', 'kiosk_schedule',
+                       'duty_teacher_save', 'duty_teacher_delete', 'duty_teachers_import',
+                       'duty_slots', 'duty_assign_apply', 'kiosk_duty_today', 'kiosk_duty_sign',
+                       'duty_today', 'duty_sign',
+                       'duty_slot_set', 'duty_handover', 'duty_link_signer', 'duty_sign_clear')
+ORDER BY 1, 2;

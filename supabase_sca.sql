@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS sca.applicant_pool (
     student_id TEXT NOT NULL,                       -- 5자리 학번 (예: 30115)
     phone_number TEXT,
     role TEXT DEFAULT 'student' CHECK (role IN ('student', 'parent', 'teacher', 'admin', 'applicant')),
-    status TEXT DEFAULT 'applied' CHECK (status IN ('applied', 'pending', 'approved', 'rejected')),
+    status TEXT DEFAULT 'approved' CHECK (status IN ('applied', 'pending', 'approved', 'rejected')),   -- 교사가 등록 = 바로 승인
     pledge_accepted BOOLEAN DEFAULT FALSE,
     privacy_accepted BOOLEAN DEFAULT FALSE,
     pledged_at TIMESTAMPTZ,
@@ -401,11 +401,8 @@ VALUES
     ('sca-signatures',         'sca-signatures',         true)   -- 안전 감독 교사 서명
 ON CONFLICT (id) DO NOTHING;
 
+-- 접근 권한(보기·올리기는 누구나, 덮어쓰기·지우기는 교사·관리자만)은 supabase_sca_kiosk.sql 12-1 에서 설정합니다.
 DROP POLICY IF EXISTS "sca signatures access" ON storage.objects;
-CREATE POLICY "sca signatures access" ON storage.objects
-    FOR ALL TO public
-    USING      (bucket_id IN ('sca-student-signatures', 'sca-parent-signatures', 'sca-signatures'))
-    WITH CHECK (bucket_id IN ('sca-student-signatures', 'sca-parent-signatures', 'sca-signatures'));
 
 
 -- ── 9. 초기 데이터 ─────────────────────────────────────────────────
